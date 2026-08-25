@@ -8,7 +8,7 @@
     "dev:edge": "bun run build && wrangler dev",
     "build": "wrangler types --check && vite build",
     "prepare": "svelte-kit sync || echo ''",
-    "typecheck": "wrangler types && svelte-kit sync && svelte-check-rs",
+    "typecheck": "wrangler types && svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --threshold error --output human",
     "e2e": "playwright test"
   },
   "dependencies": {
@@ -24,7 +24,7 @@
     "@tailwindcss/vite": "4.3.3",
     "@typescript/native-preview": "7.0.0-dev.20260707.2",
     "svelte": "5.56.10",
-    "svelte-check-rs": "0.11.0",
+    "svelte-check": "4.7.6",
     "tailwindcss": "4.3.3",
     "typescript": "6.0.3",
     "vite": "8.2.2",

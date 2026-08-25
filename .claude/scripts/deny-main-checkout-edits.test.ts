@@ -248,16 +248,29 @@ test("settings routes every file-editing tool to this hook", async () => {
 // two pin decisions that would otherwise regress silently, and they sit here
 // because the test above already resolves and reads that file.
 
-// svelte-check (the official one) takes 30-51s on a real SvelteKit frontend — long
-// enough that the agent has moved on before it answers, which is why svelte#17798's
-// author defers it out of the agent loop entirely. svelte-check-rs is the batch-first,
-// tsgo-backed replacement. A well-meaning "fix" of the tool name would quietly restore
-// the 50s stall, and only a stopwatch would notice.
-test("the per-edit typecheck hook uses svelte-check-rs, never the official svelte-check", async () => {
+// Two things this pins, both reverting a change made and undone on 2026-08-25:
+//
+// 1. NOT svelte-check-rs. It looks like a straight upgrade — genuinely good template
+//    checking, diagnostics byte-identical to the official tool across TS errors, {#each}
+//    typing, a11y and unused CSS, and ~2x faster. But when tsgo exits non-zero (an OOM on
+//    a constrained CI runner is routine) it reports "found 0 errors", emits [] for
+//    --output json, and EXITS 0 with real errors present. Its binary also carries
+//    `curl -fsSL https://bun.sh/install | bash`.
+// 2. NOT --tsgo either. Official svelte-check accepts that flag and inherits the SAME
+//    silent green when it does — the defect belongs to delegating to tsgo, not to any one
+//    wrapper. Verified: crashing tsgo, 3 real errors, `found 0 errors`, exit 0. Without
+//    the flag svelte-check uses its own svelte2tsx + TypeScript path and exits 1.
+//
+// The speed argument that motivated both is ~570ms on a template-sized app (1.59s vs
+// 2.16s). The 30-51s figure from svelte#17798 describes a large codebase, not this one.
+test("the per-edit typecheck hook uses official svelte-check, without --tsgo", async () => {
   const { command, asyncRewake } = typecheckHook(await settings());
-  expect(command).toContain("svelte-check-rs");
-  // `svelte-check` as its own word — `svelte-check-rs` must not satisfy this.
-  expect(command).not.toMatch(/svelte-check(?!-rs)/);
+  expect(command).toMatch(/bunx svelte-check(?!-rs)/);
+  expect(command).not.toContain("svelte-check-rs");
+  // The flag that would silently reintroduce the bug.
+  expect(command).not.toContain("--tsgo");
+  // Errors must fail the hook; warnings (a11y, unused CSS) must not.
+  expect(command).toContain("--threshold error");
   // Without asyncRewake a whole-package check blocks every single edit.
   expect(asyncRewake).toBe(true);
 });

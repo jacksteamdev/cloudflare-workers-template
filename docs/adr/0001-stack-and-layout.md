@@ -154,20 +154,60 @@ Following `yosoy`, the newer of the two reference repos: `oxfmt` is the single f
 TS/JS/Markdown/`.svelte`, `oxlint` is the linter. One toolchain family, Rust-fast, and fast enough
 to run inside a per-edit agent hook rather than only at commit time.
 
-### Typechecking: `svelte-check-rs` (pinned `0.11.0`), and TypeScript 6 alongside tsgo 7
+### Typechecking: official `svelte-check --tsgo`, and TypeScript 6 alongside tsgo 7
 
-**`svelte-check-rs` replaces the official `svelte-check`.** The reason is latency, and latency
-here is a correctness property of the agent loop, not a comfort: the official `svelte-check`
-measures **30–51 seconds** on a real frontend, which makes it useless as a per-edit signal. It is
-not just us — `sveltejs/svelte#17798` records a user deliberately moving it _out_ of their agent
-loop for exactly this reason. A check an agent cannot afford to run is a check that does not run.
-`svelte-check-rs` is tsgo-backed, batch-first with no LSP, and explicitly built for pipelines and
-agents.
+The starting concern was latency, and latency here is a correctness property of the agent loop
+rather than a comfort: an unaccelerated `svelte-check` measures **30–51 seconds** on a real
+frontend, and `sveltejs/svelte#17798` records a user deliberately moving it _out_ of their agent
+loop for exactly that reason. A check an agent cannot afford to run is a check that does not run.
 
-The risk, stated plainly: it is **third-party**, at `0.11.x`, and its diagnostic parity with the
-official tool is _claimed_ ("drop-in") but was under separate review at the time of writing. Hence
-the exact pin. If it ever disagrees with the official tool on a real file, that is the signal to
-re-run the comparison.
+We first adopted **`svelte-check-rs`** — a third-party Rust reimplementation — and **reverted it
+the same day, 2026-08-25.** Recording why, because the surface evidence was genuinely good and
+someone will propose it again.
+
+What held up: its template-expression checking is real (it reimplements the svelte2tsx transform
+rather than skipping markup), and a differential test against the official tool produced
+byte-identical diagnostics across TS errors in script and template, `{#each}` item typing, Svelte
+compiler warnings, 13 a11y rules, and unused CSS selectors.
+
+What disqualified it, both reproduced directly:
+
+1. **It can exit 0 having checked nothing.** When `tsgo` exits non-zero — an OOM on a constrained
+   CI runner is routine — it prints to stderr but never increments its error count. Shadowing
+   `node_modules/.bin/tsgo` with a stub that exits 137, against a file holding three real type
+   errors, produced `found 0 errors and 0 warnings`, `[]` from `--output json`, and **exit 0**.
+   Upstream issue #173, open since 2026-07-29, no maintainer reply. Official `svelte-check` with
+   the same crashing `tsgo` still reported every error and exited 1.
+2. **The shipped binary contains `curl -fsSL https://bun.sh/install | bash`** — an unpinned,
+   unverified remote-install path inside a typechecker that runs in CI. Undocumented in its README.
+
+It also demotes missing-required-prop and wrong-snippet-signature to warnings at position `0:0`,
+which `--threshold error` does not filter on and therefore does not catch.
+
+The latency argument did not survive either — but not for the reason we first thought, and the
+correction matters more than the original point.
+
+Official `svelte-check@4.7.6` ships its own `--tsgo` flag, and the obvious move was to take it:
+same tool, most of the speed. Testing it revealed that **`svelte-check --tsgo` reproduces the
+silent green exactly** — crashing `tsgo`, three real errors present, `found 0 errors`, exit 0.
+The defect is a property of **delegating to `tsgo`**, not of svelte-check-rs specifically; the
+Rust wrapper was the first place we happened to see it. Adopting `--tsgo` would have reintroduced
+the precise bug we were reverting to escape.
+
+So we run `svelte-check` **without** `--tsgo`, on its own svelte2tsx + TypeScript path, which
+exits 1 correctly under the same conditions. Measured cost of soundness on this project: **570ms**
+(1.59s → 2.16s). The 30–51s figure that started this whole line of reasoning is a large-codebase
+number and does not describe a template-sized app.
+
+**The lesson worth keeping** is about how the two tools were tested. Feeding both a deliberately
+broken file proves only that the diagnostics agree — it cannot find an infrastructure failure,
+because the infrastructure is working during that test. The test that mattered was breaking the
+_runner_, not the _input_.
+
+**TypeScript `6.0.3` and `@typescript/native-preview` (tsgo 7) are both installed. This is not a
+mistake.** `@sveltejs/kit@2.70.3` peer-requires `typescript ^5.3.3 || ^6.0.0` and rejects 7, so
+TS 6 stays as SvelteKit's compiler-services dependency, while tsgo is the engine behind
+`svelte-check --tsgo`. They have different jobs.
 
 **TypeScript `6.0.3` and `@typescript/native-preview` (tsgo 7) are both installed. This is not a
 mistake.** `@sveltejs/kit@2.70.3` peer-requires `typescript ^5.3.3 || ^6.0.0` and rejects 7, so
@@ -216,7 +256,7 @@ ignored later. Provisioning turns each tier on; nothing needs to be commented ou
   the price of the export ceiling described above, and it is paid up front.
 - The API cannot be reached from a browser, curl, or Postman without going through web. That is
   the point, but it does change how you debug: use `wrangler dev` against `apps/api` locally.
-- Several exact pins (`drizzle-arktype@0.1.3`, `svelte-check-rs@0.11.0`, SvelteKit 2.x) will go
+- Several exact pins (`drizzle-arktype@0.1.3`, `svelte-check@4.7.6`, SvelteKit 2.x) will go
   stale. Each one records the constraint that put it there, so a future upgrade is a decision with
   evidence rather than a coin flip. `bun run check:deps` enforces that every manifest pins exact
   versions.
@@ -235,8 +275,10 @@ ignored later. Provisioning turns each tier on; nothing needs to be commented ou
 - **`drizzle-arktype` stays dormant while arktype or Drizzle moves.** The pin protects us from
   regression, not from abandonment. If a Drizzle release breaks `0.1.3`, migrating to `drizzle-zod`
   is the fallback — with the `Date` trap unchanged.
-- **`svelte-check-rs` diverges from official diagnostics**, or the official `svelte-check` gets
-  fast enough to sit in a per-edit hook. Either one settles it.
+- **`svelte-check-rs` fixes issue #173** — that is, a failed `tsgo` becomes a non-zero exit rather
+  than a silent "0 errors" — **and drops the `curl | bash` path from its binary.** Both, not
+  either. Its diagnostics were never the problem, so a parity report alone does not reopen this;
+  the crashing-`tsgo` test described above is the bar.
 - **A third public surface appears** (a marketing site, a native shell). That is a new `apps/*`
   entry, not a change to this decision — but it would be the moment to check whether web should
   still be the only front door.
