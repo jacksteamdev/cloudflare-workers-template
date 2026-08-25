@@ -1,0 +1,64 @@
+# Git-hook tier of the three-tier check strategy (the other two are the per-edit
+# Claude Code hooks in .claude/settings.json and the full suite in
+# .github/workflows/ci.yml). Each tier is scoped to what it can afford:
+#
+#   pre-commit    — cheap, STAGED-file-scoped: format-check + lint + dep pinning.
+#                   The safety net for files edited outside Claude Code (vim, the
+#                   GitHub web UI, `git apply`) that never hit the per-edit hooks.
+#   pre-push      — expensive, RANGE-scoped: typecheck + tests across the whole
+#                   workspace. Too slow per commit, too important to leave to CI.
+#   post-checkout — provision a freshly-created worktree (env symlinks + install).
+#
+# Gating is structural: each command's `glob` means lefthook runs it ONLY when
+# matching files are staged. A docs-only commit never pays for oxlint.
+#
+# Activate with `bunx lefthook install` from the MAIN checkout — never an
+# ephemeral worktree, or it bakes that worktree's path into the shared hook
+# (lefthook#1398). The hooks live in the shared .git/hooks, so one install covers
+# every worktree; when that worktree is later pruned, the baked path dangles and
+# every hook in every checkout silently stops firing.
+
+# Quiet lefthook's success chrome — post-checkout fires on every `git switch`, and
+# a banner per switch is noise. Failures still print in full where it counts.
+output: false
+
+pre-commit:
+  commands:
+    # --- Format + lint over staged code ---
+    # `--no-error-on-unmatched-pattern`: .oxfmtrc.json ignores .changeset/ and
+    # CHANGELOG.md, so a commit of ONLY a changeset leaves oxfmt with zero
+    # matching paths — an error, and a blocked commit, for a file it was told to
+    # skip.
+    oxfmt:
+      glob: "*.{ts,js,mjs,cjs,svelte,json,jsonc,css,md}"
+      run: bunx oxfmt --check --no-error-on-unmatched-pattern {staged_files}
+    oxlint:
+      glob: "*.{ts,js,mjs,cjs,svelte}"
+      run: bunx oxlint {staged_files}
+    # --- Cross-cutting: every package.json must pin exact versions ---
+    pinned-deps:
+      # Brace alt matches BOTH the root manifest and nested ones — lefthook's
+      # `**/package.json` alone misses the root file (no dir prefix to consume).
+      glob: "{,**/}package.json"
+      run: bun run scripts/check-pinned-deps.ts {staged_files}
+
+pre-push:
+  commands:
+    # Workspace-wide, so no glob narrowing by package — but still gated on the
+    # languages that can break them, so a README-only push doesn't pay for tsgo.
+    typecheck:
+      glob: "*.{ts,svelte}"
+      run: bun run typecheck
+    test:
+      glob: "*.{ts,svelte}"
+      run: bun run test
+
+# Auto-provision a freshly-created worktree: env symlinks + `bun install` +
+# `svelte-kit sync`, so `git worktree add` lands a ready-to-run tree with no
+# manual step. git passes the previous HEAD as {1}; the script gates on it
+# (all-zero SHA = worktree creation / fresh clone -> run; real SHA = routine
+# checkout -> no-op), which is why {1} must be forwarded.
+post-checkout:
+  commands:
+    bootstrap-worktree:
+      run: bun .claude/scripts/worktree-bootstrap.ts {1}

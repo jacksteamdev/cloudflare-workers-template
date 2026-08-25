@@ -1,0 +1,17 @@
+# Worktree provisioning manifest — files symlinked from the main checkout into
+# every new git worktree. Gitignore-style: one path or glob per line, '#'
+# comments, blank lines ignored. Patterns are matched against the main checkout;
+# scanning only yields files that exist, so an unmatched line simply no-ops.
+#
+# These are gitignored secret files that `git worktree add` does not copy. We
+# symlink (not copy) so edits to the main checkout's files flow through to every
+# worktree automatically — don't write to these from inside a worktree.
+#
+# Consumed by `.claude/scripts/worktree-bootstrap.ts`.
+
+# Root env — Bun and Vite load it automatically.
+.env
+
+# Per-app Wrangler secrets. `.dev.vars` is NOT interchangeable with `.env`:
+# wrangler reads only the former, Vite only the latter, so both must travel.
+apps/*/.dev.vars

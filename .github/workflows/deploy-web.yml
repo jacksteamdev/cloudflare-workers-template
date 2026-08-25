@@ -1,0 +1,184 @@
+# Production tier for `myapp` (apps/web, SvelteKit 2 + adapter-cloudflare). A deliberate,
+# changesets-driven promotion — NEVER an implicit merge. `workflow_dispatch` only: release.yml
+# dispatches this when a release publishes `@myapp/web` or `@myapp/shared`. Merging to main deploys
+# STAGING, nothing else.
+#
+# This Worker is the FRONT DOOR: it owns the public hostname, serves the app, and is the only thing
+# the browser ever talks to. `myapp-api` sits behind it on the `API` service binding with no
+# hostname of its own, so a 200 from here is also the only end-to-end proof that the binding
+# resolves. No migrations in this file — D1 belongs to the API Worker and is migrated by
+# deploy-api.yml.
+#
+# Guarded twice, like every deploy tier in this template: the run must be on `main`, and the deploy
+# skips gracefully with a `::notice::` when Cloudflare is not provisioned yet.
+name: Deploy web
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Never cancel a production deploy mid-flight. Two release dispatches landing close together could
+# otherwise race to `wrangler deploy` the same Worker and the loser silently wins. Queue instead.
+concurrency:
+  group: deploy-web-production
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      enabled: ${{ steps.check.outputs.enabled }}
+    steps:
+      # FIRST, before anything else in the workflow: a dispatch can name any ref, and a production
+      # deploy from a feature branch would ship unreviewed code to the live hostname. Unlike every
+      # other guard here this one FAILS rather than skipping — it is not an un-provisioned template,
+      # it is someone deploying the wrong thing.
+      - name: Guard ref
+        run: |
+          if [ "${{ github.ref }}" != "refs/heads/main" ]; then
+            echo "::error::Production deploys must run from main (got ${{ github.ref }})"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v6
+
+      - id: check
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          # Assert the configs BEFORE grepping them: `grep -q` on a missing file exits 2, which the
+          # `elif` below would read as "not a placeholder" and flip the guard from inert to
+          # provisioned. A renamed config must be loud here, not quietly treated as ready.
+          for cfg in apps/web/wrangler.jsonc apps/api/wrangler.jsonc; do
+            if [ ! -f "$cfg" ]; then
+              echo "::error::$cfg is missing — cannot decide whether the front door is provisioned."
+              exit 1
+            fi
+          done
+
+          # THE PLACEHOLDER CHECK READS THE API'S CONFIG, NOT WEB'S, AND THAT IS DELIBERATE. Web
+          # owns no D1 — but it does declare a service binding to `myapp-api`, and a placeholder D1
+          # id is the single reliable signal that nobody has provisioned this Cloudflare account
+          # yet, which means `myapp-api` does not exist either. Deploying the front door on its own
+          # in that state publishes a public hostname whose every API call fails, with a green run
+          # to say it went fine.
+          # The grep matches the bare placeholder UUID rather than a `"database_id": "..."` pair:
+          # this is formatted jsonc, so key and value can legally end up on different lines.
+          if [ -z "$CF_TOKEN" ]; then
+            echo "::notice::CLOUDFLARE_API_TOKEN not set — skipping the web deploy (Cloudflare provisioning pending)."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          elif grep -q '00000000-0000-0000-0000-000000000000' apps/api/wrangler.jsonc; then
+            echo "::notice::apps/api/wrangler.jsonc still carries the placeholder D1 database_id, so myapp-api has never been deployed and web's API service binding would dangle — skipping the web deploy. Run \`bun run setup\` (or \`npx wrangler d1 create myapp\`) and paste the real id."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  deploy:
+    needs: guard
+    if: ${{ needs.guard.outputs.enabled == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+
+      # Wrangler runs under NODE, not bun. Under bun on Linux wrangler silently self-exits on its
+      # first Cloudflare API call — no stderr, nothing in its own log file (diagnosed 2026-07-20 via
+      # strace: a deliberate exit_group(1) mid-request). Under node the same command works. Build
+      # steps stay on bun; only wrangler needs node, which is why every wrangler invocation below is
+      # `npx wrangler` and never `bunx wrangler`.
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - run: bun install --frozen-lockfile
+
+      - name: Derive version
+        id: version
+        run: echo "version=$(jq -r .version apps/web/package.json)" >> "$GITHUB_OUTPUT"
+
+      # Root build, not a per-app one: `bun run --filter '*' build` walks the workspace dependency
+      # graph so `@myapp/shared` is built before the app that imports it. Building only `apps/web`
+      # would compile against whatever `packages/shared/dist` happened to be lying around — on a
+      # clean runner, nothing.
+      - name: Build
+        run: bun run build
+
+      - name: Deploy
+        id: deploy
+        working-directory: apps/web
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          VERSION: ${{ steps.version.outputs.version }}
+          # Optional repo variable. Set it when the production front door answers on a custom
+          # hostname instead of `*.workers.dev` — otherwise the URL is scraped from wrangler's own
+          # output, and the smoke step has nothing to probe.
+          PRODUCTION_URL_OVERRIDE: ${{ vars.PRODUCTION_URL }}
+        run: |
+          set -euo pipefail
+          # `--env=""` explicitly targets the TOP-LEVEL (production) config. wrangler.jsonc defines
+          # `env.staging`, and wrangler warns on an ambiguous target when a config has named
+          # environments and none is given; the empty string is wrangler's own documented way to say
+          # "the top-level one". Assets serve through the ASSETS binding declared in wrangler.jsonc,
+          # so there is no positional asset argument here. `wrangler deploy` has no commit-message
+          # flag (that is a Pages affordance) — the deploy message is this log line and the version
+          # trail is the changesets tag.
+          echo "Deploying myapp v$VERSION (${{ github.sha }})"
+          # Captured, not streamed, for two reasons: under `set -e` a failing $() aborts the script
+          # before the echo and swallows wrangler's diagnostics, and the smoke step needs the
+          # hostname wrangler prints.
+          set +e
+          OUT=$(npx wrangler deploy --env="" 2>&1)
+          RC=$?
+          set -e
+          echo "$OUT"
+          if [ "$RC" -ne 0 ]; then
+            echo "::error::wrangler deploy exited $RC — output above"
+            exit "$RC"
+          fi
+          URL="${PRODUCTION_URL_OVERRIDE:-}"
+          if [ -z "$URL" ]; then
+            URL=$(echo "$OUT" | grep -oE 'https://[a-z0-9.-]+\.workers\.dev' | head -n1 || true)
+          fi
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+
+      # Poll rather than probe once: a freshly deployed Worker version can serve a transient
+      # 404/redirect for a few seconds while it propagates, and `curl --retry` does NOT retry a 404.
+      #
+      # An unresolvable URL FAILS this step rather than skipping it. By the time execution is here
+      # the guard has already passed, so this repo IS provisioned and something is live on a
+      # hostname — skipping would mean choosing not to verify a deploy we could verify, with no
+      # self-terminating condition: nobody reads a `::notice::` on a green run, so production would
+      # deploy unverified forever. Setting the PRODUCTION_URL repo variable fixes it once.
+      - name: Smoke
+        env:
+          PRODUCTION_URL: ${{ steps.deploy.outputs.url }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PRODUCTION_URL:-}" ]; then
+            echo "::error::The deploy succeeded but no hostname could be determined, so it went unverified. myapp has \`workers_dev\` disabled (or wrangler's output format changed) and no PRODUCTION_URL repo variable is set — set it to the public front-door URL (\`gh variable set PRODUCTION_URL --body https://example.com\`)."
+            exit 1
+          fi
+          echo "GET ${PRODUCTION_URL}/ (polling until 200)"
+          status=000
+          for attempt in $(seq 1 15); do
+            status=$(curl -sS -o /dev/null -w '%{http_code}' "${PRODUCTION_URL}/" || echo 000)
+            echo "  attempt ${attempt} -> ${status}"
+            if [ "${status}" = "200" ]; then
+              echo "Smoke OK: ${PRODUCTION_URL}/ served 200 — front door up and its API binding resolved."
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::${PRODUCTION_URL}/ did not serve 200 within ~75s (last: ${status})"
+          exit 1

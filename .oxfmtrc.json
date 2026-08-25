@@ -6,6 +6,9 @@
     "**/dist/",
     "**/CHANGELOG.md",
     ".changeset/",
-    "bun.lock"
+    "bun.lock",
+    "AGENTS.md",
+    ".claude/skills/",
+    ".claude/agents/"
   ]
 }

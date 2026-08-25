@@ -1,0 +1,240 @@
+# Janitor for leaked preview databases.
+#
+# The preview tier creates a FRESH D1 database per pull request, named `myapp-pr-<N>`, so that a PR
+# can run migrations and write rows without touching staging. `pr-close-cleanup.yml` deletes it when
+# the PR closes. That cleanup is the primary control and this workflow is not a replacement for it.
+#
+# But close-time cleanup is a single attempt at a single moment, and it can simply not happen: the
+# runner is down when the PR closes, the cleanup workflow itself is broken or was edited into a
+# no-op, the head branch was force-deleted, the API call 500s. When it misses, the database is
+# ORPHANED — nothing else in the system will ever mention it again. It keeps its rows, keeps costing
+# storage, and keeps occupying one of the account's D1 slots, silently and forever. Nothing goes
+# red; the repo just slowly fills up until a `d1 create` starts failing for a reason nobody can
+# place.
+#
+# So: sweep weekly, cross-check every `myapp-pr-<N>` database against the state of PR #N, and delete
+# the ones whose PR is closed, merged, or gone. An OPEN PR's database is never touched.
+#
+# ONE SWEEP FINDING A PILE OF ORPHANS IS ITSELF THE BUG. This workflow deleting four or five
+# databases does not mean it is working well — it means `pr-close-cleanup.yml` has stopped working,
+# and every future PR will leak too. Past a small threshold it opens an issue about the cleanup
+# workflow rather than quietly tidying up after it.
+name: D1 preview sweeper
+
+on:
+  schedule:
+    # Weekly, Mondays. A leaked database costs storage and a slot, not an outage, so daily would be
+    # noise; monthly would let a broken cleanup rack up a month of PRs before anyone heard about it.
+    # 04:17 rather than 04:00 deliberately: GitHub queues everything scheduled on the hour and
+    # delays it under load, and a sweep that runs late is a sweep nobody trusts the timing of.
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read # actions/checkout
+  pull-requests: read # `gh pr view` — the whole cross-check
+  issues: write # the leak report below
+
+# Never run two sweeps at once: both would see the same orphan, both would call `d1 delete`, and the
+# loser would log a confusing failure for a database that was in fact correctly removed.
+concurrency:
+  group: d1-sweeper
+  cancel-in-progress: false
+
+jobs:
+  sweep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+
+      # Wrangler runs under NODE, not bun. Under bun on Linux wrangler silently self-exits on its
+      # first Cloudflare API call — no stderr, nothing in its own log file (diagnosed 2026-07-20 via
+      # strace: a deliberate exit_group(1) mid-request). Under node the same command works, which is
+      # why every wrangler invocation below is `npx wrangler` and never `bunx wrangler`.
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      # Only so `npx wrangler` resolves the version this repo pins rather than fetching whatever is
+      # latest — the exact-pin policy applies to the sweeper too, and a wrangler that deletes
+      # databases is the last place to want an unpinned binary.
+      - run: bun install --frozen-lockfile
+
+      - name: Sweep orphaned preview databases
+        id: sweep
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          # Inert, not broken, on a repo that has never been provisioned — same contract as every
+          # deploy tier here. There are no preview databases without a Cloudflare account, so there
+          # is nothing to sweep and nothing to complain about.
+          if [ -z "${CF_TOKEN:-}" ]; then
+            echo "::notice::CLOUDFLARE_API_TOKEN not set — no preview databases can exist yet, nothing to sweep."
+            echo "orphans=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ ! -d apps/api ]; then
+            echo "::notice::apps/api does not exist in this checkout — nothing to sweep."
+            echo "orphans=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Wrangler is run from the app that owns D1 so it picks up that Worker's config (and the
+          # workspace-pinned wrangler binary). `d1 list` and `d1 delete` are ACCOUNT-level calls —
+          # they resolve databases by name through the API, not through any binding — so no `--env`
+          # is involved and staging's databases are in no danger from this.
+          cd apps/api
+
+          if ! LIST=$(npx wrangler d1 list --json 2>/tmp/d1-list.err); then
+            echo "::error::\`wrangler d1 list\` failed — sweeping nothing. stderr:"
+            cat /tmp/d1-list.err
+            exit 1
+          fi
+          if ! NAMES=$(echo "$LIST" | jq -r '.[].name // empty'); then
+            echo "::error::could not parse \`wrangler d1 list --json\` as JSON — its output format changed. Raw output:"
+            echo "$LIST"
+            exit 1
+          fi
+
+          # Anchored on both ends: `myapp-pr-12` matches, `myapp-pr-12-old` and `myapp` do not. Only
+          # databases this repo's preview tier creates are ever candidates for deletion.
+          CANDIDATES=$(echo "$NAMES" | grep -E '^myapp-pr-[0-9]+$' || true)
+          if [ -z "$CANDIDATES" ]; then
+            echo "No myapp-pr-<N> databases exist — nothing to sweep."
+            echo "orphans=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Preview databases found:"
+          echo "$CANDIDATES" | sed 's/^/  /'
+
+          # A FAILED QUESTION IS NOT AN ANSWER. Deleting on any non-zero exit would mean a rate
+          # limit or a five-second API blip destroys the database of an OPEN pull request. Only a
+          # response that positively says "this PR does not exist" counts as absent; anything else
+          # is UNKNOWN, and unknown means leave it alone and say so.
+          lookup_state() {
+            local n="$1" out
+            if out=$(gh pr view "$n" --repo "$REPO" --json state --jq .state 2>&1); then
+              printf '%s' "$out"
+              return 0
+            fi
+            if printf '%s' "$out" | grep -qiE 'could not resolve|not found|no pull requests'; then
+              printf 'GONE'
+              return 0
+            fi
+            echo "    query failed: ${out}" >&2
+            printf 'UNKNOWN'
+          }
+
+          KEPT=0
+          ORPHANS=0
+          DELETED=0
+          FAILED=0
+          UNKNOWN=0
+          DELETED_NAMES=""
+
+          # A here-string, not a pipe: a `while` loop on the right-hand side of a pipe runs in a
+          # SUBSHELL, and every counter incremented in it would be discarded at the closing `done`.
+          # The sweep would then report zero orphans however many it deleted.
+          while read -r db; do
+            [ -z "$db" ] && continue
+            N="${db##*-}"
+            STATE=$(lookup_state "$N")
+            case "$STATE" in
+              OPEN)
+                echo "  ${db}: PR #${N} is open — keeping."
+                KEPT=$((KEPT + 1))
+                continue
+                ;;
+              CLOSED | MERGED)
+                echo "  ${db}: PR #${N} is ${STATE} — orphaned, deleting (pr-close-cleanup.yml should already have)."
+                ;;
+              GONE)
+                echo "  ${db}: PR #${N} does not exist — orphaned, deleting."
+                ;;
+              *)
+                echo "::warning::${db}: could not determine the state of PR #${N}, so it was NOT deleted. This is not evidence the PR is open; the next sweep will look again."
+                UNKNOWN=$((UNKNOWN + 1))
+                continue
+                ;;
+            esac
+
+            ORPHANS=$((ORPHANS + 1))
+            # `--skip-confirmation` because `d1 delete` prompts otherwise; in CI the prompt would
+            # either hang until the job timeout or take a defaulted answer, and neither is a thing
+            # to leave to chance on a destructive call.
+            if npx wrangler d1 delete "$db" --skip-confirmation; then
+              echo "  ${db}: deleted."
+              DELETED=$((DELETED + 1))
+              DELETED_NAMES="${DELETED_NAMES}${db}"$'\n'
+            else
+              echo "::warning::could not delete ${db} — leaving it for the next sweep."
+              FAILED=$((FAILED + 1))
+            fi
+          done <<< "$CANDIDATES"
+
+          echo "Sweep complete: ${DELETED} deleted, ${FAILED} failed, ${KEPT} kept (open PRs), ${UNKNOWN} undetermined."
+          {
+            echo "orphans=${ORPHANS}"
+            echo "deleted=${DELETED}"
+            echo "failed=${FAILED}"
+            echo "names<<SWEEP_EOF"
+            echo "${DELETED_NAMES}"
+            echo "SWEEP_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      # The threshold is the point of this step. One or two orphans is ordinary attrition — a runner
+      # restarted, an API call 500'd — and the sweep above is exactly the right response. A PILE of
+      # them is a different fact entirely: it means `pr-close-cleanup.yml` is not doing its job at
+      # all, so every future PR will leak too, and quietly deleting the evidence once a week would
+      # hide the actual bug behind its own workaround.
+      #
+      # `|| '0'` guards the `fromJSON`: an empty output (the step exited before writing one) would
+      # otherwise make this expression fail at run time rather than evaluate to false.
+      - name: Report a leak
+        if: ${{ fromJSON(steps.sweep.outputs.orphans || '0') > 3 }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          ORPHANS: ${{ steps.sweep.outputs.orphans }}
+          DELETED: ${{ steps.sweep.outputs.deleted }}
+          FAILED: ${{ steps.sweep.outputs.failed }}
+          NAMES: ${{ steps.sweep.outputs.names }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          TITLE="🧹 Preview D1 databases are leaking"
+
+          BODY="This week's sweep found **${ORPHANS}** orphaned \`myapp-pr-<N>\` database(s) — deleted ${DELETED}, failed to delete ${FAILED}."$'\n\n'
+          BODY+="\`d1-sweeper.yml\` is a backstop, not the cleanup. Finding this many means \`pr-close-cleanup.yml\` is not deleting preview databases when PRs close, so **every PR from now on will leak one** until that is fixed. The sweeper will keep tidying up in the meantime, which is exactly why this issue exists: otherwise the real failure stays invisible."$'\n\n'
+          BODY+="Deleted this run:"$'\n\n'
+          BODY+='```'$'\n'"${NAMES}"'```'$'\n\n'
+          BODY+="- Sweep run: ${RUN_URL}"$'\n\n'
+          BODY+="Usual causes: the cleanup workflow was edited into a no-op, its \`CLOUDFLARE_API_TOKEN\` lost the D1 edit permission, or the \`pull_request: [closed]\` trigger stopped firing (a force-deleted head branch can close a PR without the runner ever picking the event up)."
+
+          # ONE issue, reused: a persistent leak comments on the open issue rather than filing a new
+          # one every week. Exact-title match against the issues LIST endpoint, not `gh issue list
+          # --search` — search rides a separate index that lags by seconds to minutes, which is
+          # exactly long enough for a rerun to miss its own issue and open a second one.
+          EXISTING=$(gh issue list --repo "$REPO" --state open --json number,title \
+            --jq "map(select(.title == \"${TITLE}\")) | first | .number // empty" || true)
+
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --repo "$REPO" --body "$BODY" \
+              && echo "Appended to existing leak issue #${EXISTING}." \
+              || echo "::error::preview D1 leak detected but could not comment on issue #${EXISTING} — ${RUN_URL}"
+          else
+            gh issue create --repo "$REPO" --title "$TITLE" --body "$BODY" \
+              && echo "Opened leak issue." \
+              || echo "::error::preview D1 leak detected but could not open an issue — ${RUN_URL}"
+          fi

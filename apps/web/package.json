@@ -1,0 +1,33 @@
+{
+  "name": "@myapp/web",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite dev",
+    "dev:edge": "bun run build && wrangler dev",
+    "build": "wrangler types --check && vite build",
+    "prepare": "svelte-kit sync || echo ''",
+    "typecheck": "wrangler types && svelte-kit sync && svelte-check-rs",
+    "e2e": "playwright test"
+  },
+  "dependencies": {
+    "@myapp/api": "workspace:*",
+    "@myapp/shared": "workspace:*",
+    "hono": "4.13.4"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.62.1",
+    "@sveltejs/adapter-cloudflare": "7.2.9",
+    "@sveltejs/kit": "2.70.3",
+    "@sveltejs/vite-plugin-svelte": "7.3.0",
+    "@tailwindcss/vite": "4.3.3",
+    "@typescript/native-preview": "7.0.0-dev.20260707.2",
+    "svelte": "5.56.10",
+    "svelte-check-rs": "0.11.0",
+    "tailwindcss": "4.3.3",
+    "typescript": "6.0.3",
+    "vite": "8.2.2",
+    "wrangler": "4.125.0"
+  }
+}

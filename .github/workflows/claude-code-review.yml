@@ -1,0 +1,332 @@
+name: Claude Code Review
+
+# The unprompted reviewer: fires on every PR push and reviews what changed since the last time it
+# reviewed. Its sibling `claude.yml` is the `@claude` mention bot; the three-layer permission model
+# both jobs use is documented in full there, and only the deltas are repeated here.
+
+on:
+  pull_request:
+    types: [opened, synchronize, ready_for_review, reopened]
+    # Optional: only run on specific file changes
+    # paths:
+    #   - "apps/**"
+    #   - "packages/**"
+
+# Never kill a paid review mid-flight. A cancelled review posts nothing, and the tokens it already
+# spent are gone — on a rapidly-pushed branch that means the PR can end up with NO completed review
+# at all. GitHub's default `queue: single` is itself the debounce we want: one run in progress plus
+# at most ONE pending, and a newer push evicts the pending run and takes its slot. So a burst of
+# pushes costs one in-flight review plus one follow-up against the settled head, and the superseded
+# runs die before spending a single token.
+#
+# Do NOT add `queue: max` (GA May 2026, up to 100 pending FIFO) — it would review every intermediate
+# SHA, at full token cost per SHA.
+#
+# This deliberately differs from the `cancel-in-progress: true` guards in the CI and preview-deploy
+# workflows: those jobs are cheap and idempotent, this one is neither.
+concurrency:
+  group: claude-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  claude-review:
+    # Skip automated release PRs (opened by the release bot) — only review human PRs.
+    if: github.event.pull_request.user.type != 'Bot'
+
+    runs-on: ubuntu-latest
+
+    # Reviews measure 2-11 min in practice. yosoy had two runs hang ~140 min apiece on the
+    # `query()`-iterator bug the action documents (the iterator stays open after the result message
+    # and the loop waits on the job timeout to be killed). Cancellation used to mask that; with
+    # cancellation deliberately gone above, this is the ONLY thing capping occupancy.
+    timeout-minutes: 20
+
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      id-token: write
+
+    steps:
+      # Graceful guard, same contract as every deploy tier in this template: a freshly-cloned
+      # template has no secrets and must go GREEN with a notice rather than red with a credential
+      # error. Secrets cannot be referenced from a job-level `if:`, so this gates the steps below.
+      - name: Check whether Claude is provisioned
+        id: guard
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          set -uo pipefail
+          if [ -z "${CLAUDE_CODE_OAUTH_TOKEN}" ]; then
+            echo "::notice::CLAUDE_CODE_OAUTH_TOKEN is not set — skipping the automatic review. Add the secret (see README.md) to enable it."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.guard.outputs.ok == 'true'
+        uses: actions/checkout@v5
+        with:
+          # Check out the PR head itself, not the default merge commit: the incremental-review
+          # ancestry checks below reason about the branch's own history, and `<last>..HEAD` on a
+          # merge commit would drag in base-branch changes that were never part of this PR.
+          ref: ${{ github.event.pull_request.head.sha }}
+          # Full history — `git merge-base --is-ancestor` needs the previously-reviewed commit to be
+          # present, and it can be many pushes back.
+          fetch-depth: 0
+          # KEPT here, and deliberately absent from claude.yml. The two repos this template is
+          # ported from disagree, and the disagreement resolves by MODE rather than by recency:
+          #
+          #   - hd-chat-app removed it (PR #173, 2026-08-17) after a concrete failure —
+          #     `fatal: could not read Username for 'https://github.com'` on the action's own
+          #     `git fetch origin --depth=20 <branch>`. That fetch is TAG mode re-fetching the PR
+          #     branch, i.e. claude.yml's mode, and the note it left behind was then copy-pasted
+          #     into its review workflow rather than observed there.
+          #   - yosoy keeps it in BOTH (PR #276, 2026-07-30), and its review workflow — this one,
+          #     `prompt:` mode, no tag-mode re-fetch — has run this way in production since.
+          #
+          # So: positive evidence for prompt mode, a real failure only in tag mode. Nothing after
+          # checkout needs the credential either — the resolve and status steps take `GH_TOKEN`
+          # from env, and this job never pushes. Keeping it means `secrets.GITHUB_TOKEN` is not
+          # left in `.git/config`, where the allow-listed `Read` tool could reach it with no
+          # classifier in the loop.
+          #
+          # If a run ever fails with the "could not read Username" error above, delete this line —
+          # the exposure it closes is already covered by `Read(.git/**)` / `Read(**/.git/**)` in
+          # the deny list below.
+          persist-credentials: false
+
+      # Work out whether this can be an incremental review, using the `commit_id` GitHub already
+      # records on every posted review as the watermark. Nothing extra is written or maintained: it
+      # is a side effect of having reviewed, it survives across runs, and unlike a marker in a
+      # comment body a PR author cannot edit it to skip review.
+      - name: Resolve incremental review base
+        id: scope
+        if: steps.guard.outputs.ok == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        # Best-effort: no `-e`, every API and git call individually guarded. Any doubt at all falls
+        # back to a FULL review — reviewing too much only costs tokens, whereas reviewing too little
+        # silently ships unreviewed code.
+        run: |
+          set -uo pipefail
+          MARKER="<!-- myapp-claude-review -->"
+
+          # `/pulls/{n}/reviews` is already scoped to this PR by its path, but it returns EVERY review
+          # on it — including humans'. Two filters, both load-bearing:
+          #   - login, or a teammate's approval becomes the watermark and the next run skips past it;
+          #   - the marker, because claude.yml (the `@claude` mention bot) posts under the same
+          #     `claude[bot]` identity, and a mention reply is not a review of the whole diff.
+          LAST=$(gh api "repos/${REPO}/pulls/${PR}/reviews" --paginate \
+            --jq "[.[] | select(.user.login == \"claude[bot]\" and (.body // \"\" | contains(\"${MARKER}\")))] | last | .commit_id // empty" || true)
+
+          REASON=""
+          if [ -z "$LAST" ]; then
+            REASON="no-previous-review"
+          elif [ "$LAST" = "$HEAD_SHA" ]; then
+            # Re-triggered on an already-reviewed head (`reopened` / `ready_for_review`). Redo it in
+            # full rather than post nothing — an empty review would look like a clean bill of health.
+            REASON="no-new-commits"
+          elif ! git cat-file -e "${LAST}^{commit}" 2>/dev/null; then
+            REASON="unknown-sha"
+          elif ! git merge-base --is-ancestor "$LAST" HEAD 2>/dev/null; then
+            # Force-push or rebase: the reviewed commit is no longer in this branch's history, so a
+            # delta against it would be meaningless.
+            REASON="history-rewritten"
+          else
+            # If the base branch has been merged in since the last review, `<last>..HEAD` also carries
+            # every commit that arrived from base — not this PR's work, and not ours to review.
+            MB=$(git merge-base "$BASE_SHA" HEAD 2>/dev/null || true)
+            if [ -n "$MB" ] && ! git merge-base --is-ancestor "$MB" "$LAST" 2>/dev/null; then
+              REASON="base-merged-in"
+            fi
+          fi
+
+          if [ -n "$REASON" ]; then
+            echo "Full review (${REASON})."
+            echo "mode=full" >> "$GITHUB_OUTPUT"
+            echo "reason=${REASON}" >> "$GITHUB_OUTPUT"
+            echo "review_base=" >> "$GITHUB_OUTPUT"
+            {
+              echo 'instruction<<SCOPE_EOF'
+              echo "Review the complete pull request diff. Read it with"
+              echo "\`gh pr diff ${PR}\`."
+              echo 'SCOPE_EOF'
+            } >> "$GITHUB_OUTPUT"
+          else
+            echo "Incremental review from ${LAST}."
+            echo "mode=incremental" >> "$GITHUB_OUTPUT"
+            echo "reason=" >> "$GITHUB_OUTPUT"
+            echo "review_base=${LAST}" >> "$GITHUB_OUTPUT"
+            {
+              echo 'instruction<<SCOPE_EOF'
+              echo "This pull request has ALREADY been reviewed up to commit ${LAST}."
+              echo "Review ONLY what changed since then:"
+              echo "\`git diff ${LAST}..${HEAD_SHA}\`."
+              echo "Read \`gh pr diff ${PR}\` only where you need wider context for a"
+              echo "finding in that range. Do not re-report anything already raised on"
+              echo "earlier commits."
+              echo 'SCOPE_EOF'
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run Claude Code Review
+        id: claude-review
+        if: steps.guard.outputs.ok == 'true'
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          show_full_output: true
+
+          # The job-level `if` already skips PRs *authored* by a bot. But the
+          # action has its own gate on the *triggering actor* (github.actor):
+          # on a `synchronize` event that actor is whoever pushed the latest
+          # commit, which is the `claude` bot when the mention bot updates the
+          # branch. Without this the action aborts with "Workflow initiated by
+          # non-human actor: claude (type: Bot)" — and an agent's own commits are
+          # exactly the ones most worth reviewing.
+          allowed_bots: "claude"
+
+          # Run the review synchronously in the main agent turn. The
+          # code-review plugin's /code-review command spawns *background*
+          # subagents and yields its turn expecting to be re-woken when they
+          # finish — that never happens in a headless one-shot CI run, so the
+          # agent ends with "still waiting on background agents", writes no
+          # buffered comments, and the job goes green with zero output.
+          # hd-chat-app shipped that for months before noticing (its PR #182 is
+          # titled "the automatic review has never once reviewed anything").
+          # Do the whole review inline instead.
+          prompt: |
+            Review pull request #${{ github.event.pull_request.number }} in
+            ${{ github.repository }}. Do all of the work yourself in this turn —
+            do NOT spawn background agents or defer to later turns; there is no
+            later turn in CI.
+
+            1. ${{ steps.scope.outputs.instruction }}
+            2. Read the surrounding source for any file where you need context.
+            3. Post your findings as inline review comments on the specific
+               lines, using `gh` / the GitHub API. Focus on correctness bugs,
+               security issues, and clear simplifications — skip nits and praise.
+            4. Finish by submitting ONE formal review with
+               `gh pr review ${{ github.event.pull_request.number }} --comment`.
+               You MUST do this even when you found nothing worth flagging — in
+               that case the body just says the review found no issues.
+
+               The body MUST begin with this exact line, on its own:
+
+               <!-- myapp-claude-review -->
+
+               That marker plus the review's `commit_id` is how the next run
+               knows which commits have already been reviewed. Skip it and the
+               next run re-reviews this PR from scratch, at full cost. Post a
+               review, not a plain issue comment — a comment carries no
+               `commit_id` and is invisible to that check.
+
+            Finish the review completely before ending your turn.
+
+          # Same three-layer model as claude.yml — auto-mode classifier, read-only
+          # allow list, whole-subcommand deny list — see the comments there. Auto
+          # mode replaced the older narrow-allow-list-only approach, which had two
+          # problems: prefix extraction starved piped reads (`gh pr diff 12 | head`
+          # → "parts require approval", job green, no review), and it forced the
+          # review's WRITES onto the allow list — `Bash(gh api:*)` was an un-judged
+          # write primitive (a PUT to the contents endpoint commits to any branch)
+          # sitting in the one job that runs unprompted on every push. Now the
+          # allow list is read-only and the writes the prompt asks for — inline
+          # comments via `gh api`, the marker review via `gh pr review --comment`
+          # — clear the classifier on their merits.
+          #
+          # The deny list differs from claude.yml's in one entry, deliberately:
+          # `gh pr review` is NOT denied here, because the incremental-review
+          # contract depends on submitting a formal review (a comment carries no
+          # `commit_id` watermark). Auto mode blocks self-approval by default,
+          # and flag-scoping the rule to `--comment` would not survive real
+          # argument order — so the classifier judges it whole.
+          #
+          # This job stays review-only by policy: it fires unprompted on every
+          # push, so it must never land commits nobody asked for. `git push` and
+          # `git remote` are denied outright; a push would also have to clear
+          # the classifier against a prompt that only ever asks for a review.
+          #
+          # `--max-turns` bounds a runaway loop's spend. It is a cost guard, not
+          # a hang guard — the ~140-minute hangs were the SDK iterator, which
+          # only `timeout-minutes` above can stop.
+          claude_args: |
+            --max-turns 60
+            --permission-mode auto
+            --allowedTools "Bash(gh pr diff:*),Bash(gh pr view:*),Bash(git diff:*),Bash(git log:*),Read,Grep,Glob"
+            --disallowedTools "Bash(curl:*),Bash(wget:*),Bash(sudo:*),Bash(git push:*),Bash(git remote:*),Bash(gh pr merge:*),Bash(gh secret:*),Bash(gh repo delete:*),Bash(gh workflow:*),Read(.env),Read(.env.*),Read(**/.env),Read(**/.env.*),Read(.dev.vars),Read(.dev.vars.*),Read(**/.dev.vars),Read(**/.dev.vars.*),Read(.git/**),Read(**/.git/**)"
+          # See https://github.com/anthropics/claude-code-action/blob/main/docs/usage.md
+          # or https://code.claude.com/docs/en/cli-reference for available options
+
+      # One pinned comment recording what this run actually covered, updated in place (find by
+      # marker, else create) so a multi-push PR doesn't accumulate status comments. `always()` so a
+      # timed-out or failed review still says so instead of leaving the PR looking unreviewed —
+      # but not when the guard skipped the job, where silence is the correct output.
+      - name: Record review scope on PR
+        if: always() && steps.guard.outputs.ok == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MODE: ${{ steps.scope.outputs.mode }}
+          REASON: ${{ steps.scope.outputs.reason }}
+          REVIEW_BASE: ${{ steps.scope.outputs.review_base }}
+          OUTCOME: ${{ steps.claude-review.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        # Best-effort: the review itself is the product, so a flaky GitHub API response must not red
+        # the job.
+        run: |
+          set -uo pipefail
+          MARKER="<!-- myapp-claude-review-status -->"
+
+          if [ "$MODE" = "incremental" ]; then
+            SCOPE="incremental — commits since \`${REVIEW_BASE:0:8}\`"
+          else
+            SCOPE="full PR (${REASON:-unknown})"
+          fi
+
+          # Don't take the action's word for it. It reports `success` even when it declines to run —
+          # notably its workflow-validation gate, which skips the review whenever this file differs
+          # from the copy on the default branch (i.e. on every PR that edits this file). Trusting
+          # OUTCOME there produced a green job and a "review complete" comment with no review behind
+          # it, which is the exact silent-green failure this workflow has been bitten by before.
+          # Check for the ARTEFACT instead: a review carrying our marker at this commit.
+          POSTED=$(gh api "repos/${REPO}/pulls/${PR}/reviews" --paginate \
+            --jq "[.[] | select(.user.login == \"claude[bot]\" and (.body // \"\" | contains(\"<!-- myapp-claude-review -->\")))] | last | .commit_id // empty" || true)
+
+          case "$OUTCOME" in
+            failure) STATUS="❌ Review failed — see the [run log](${RUN_URL})." ;;
+            cancelled) STATUS="⏹️ Review was cancelled before it finished." ;;
+            success)
+              if [ "$POSTED" = "$HEAD_SHA" ]; then
+                STATUS="✅ Review complete."
+              else
+                STATUS="⚠️ The review step reported success but recorded no review for this commit — see the [run log](${RUN_URL}). If it logged a workflow-validation skip, that is expected on a PR that edits this workflow: the action only runs the version of this file that is on \`main\`."
+              fi
+              ;;
+            *) STATUS="⚠️ Review did not run (\`${OUTCOME}\`) — see the [run log](${RUN_URL})." ;;
+          esac
+
+          BODY="${MARKER}"$'\n'"${STATUS}"$'\n\n'"Scope: ${SCOPE}, at \`${HEAD_SHA:0:8}\`."
+
+          # `|| true` on the lookup: a transient non-JSON response must not abort the step. An empty
+          # CID just means "create" below; a flaky create/update logs a notice and the next push
+          # reconciles.
+          CID=$(gh api "repos/${REPO}/issues/${PR}/comments" --paginate \
+            --jq "map(select(.body | contains(\"${MARKER}\"))) | first | .id // empty" || true)
+          if [ -n "$CID" ]; then
+            gh api -X PATCH "repos/${REPO}/issues/comments/${CID}" -f body="$BODY" >/dev/null \
+              && echo "Updated existing review-status comment ${CID}." \
+              || echo "::notice::could not update review-status comment"
+          else
+            gh pr comment "$PR" --repo "$REPO" --body "$BODY" \
+              && echo "Created review-status comment." \
+              || echo "::notice::could not create review-status comment"
+          fi

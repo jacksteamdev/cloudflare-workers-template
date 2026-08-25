@@ -1,0 +1,209 @@
+# The comprehensive backstop: every quality check this repo has, on every PR and every push to
+# main. Pre-push hooks (lefthook) run the affected subset for speed; this tier runs the lot.
+#
+# The structure is driven by how GitHub bills: PER JOB, rounded UP to the whole minute. Splitting
+# checks across jobs therefore costs strictly more than running them in one — each extra job
+# repeats the ~60s checkout + `bun install`, and a job that does ten seconds of real work is still
+# billed a full minute. So ALL checks share ONE environment here and fan out as processes inside
+# it (scripts/ci-checks.ts), which buys the same wall-clock parallelism for free.
+#
+# What that would normally cost is the per-check red/green line in the PR checks pane. It is
+# bought back inside the runner instead: a step-summary table, ::group::-folded logs for passes,
+# UNFOLDED logs for failures, ::error::/::warning:: annotations, and .ci-logs/ uploaded as an
+# artifact when the job fails. Which checks exist and what is advisory lives in
+# scripts/ci-checks/plan.ts, unit-tested by scripts/ci-checks/plan.test.ts.
+#
+# `ci-ok` is the SINGLE status to mark required in branch protection. Never mark `ci` itself:
+# it is gated on path filters, and a skipped job reports "Skipped" — which satisfies a required
+# check — whereas a workflow-level `paths:` filter would leave the required check stuck on
+# "expected" forever.
+#
+# DELIBERATELY NOT HERE — e2e. Playwright runs in the preview workflow, against the deployed
+# preview URL, because that is the only place it exercises the real Worker, the real ASSETS
+# binding and the real edge routing. See the same note in scripts/ci-checks/plan.ts.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  # dorny/paths-filter resolves a PR's changed files via the GitHub API (it has no base ref to
+  # diff against in a shallow PR checkout), which needs read access to the pull request. Without
+  # it the filter step dies with "Resource not accessible by integration". `push` to main diffs
+  # commits directly and never exercises this scope.
+  pull-requests: read
+
+# Cancel superseded runs so a force-push does not leave the old commit's jobs running. Grouped per
+# PR, falling back to the ref for pushes. We do NOT cancel on push to main: that run gates the
+# deploy, so it must always finish rather than be cancelled by the next merge.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # ONE billable job for every check: format, lint, pinned deps, the changeset advisory, unit
+  # tests and typecheck.
+  #
+  # Deliberately has NO job-level `if:` — it always starts, because it carries the paths-filter
+  # that everything else reads. When nothing relevant changed, the `gate` step short-circuits and
+  # every remaining step skips, so the cost is a checkout and a few seconds.
+  ci:
+    runs-on: ubuntu-latest
+    # Outer backstop only — scripts/ci-checks.ts enforces a tighter per-check timeout and, unlike
+    # this one, prints the summary table on its way out. If GitHub ever hard-kills the job at this
+    # limit, the run's whole story is lost, so it sits well above the per-check ceilings.
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          # Full history + the base branch, so `changeset status --since` has something to diff
+          # against: it runs `git merge-base origin/<base> HEAD`, which a --depth=1 fetch cannot
+          # satisfy once the PR branch falls behind.
+          fetch-depth: 0
+
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          # `global` is folded into EVERY filter via a YAML anchor (dorny/paths-filter flattens
+          # the aliased list; a filter matches if ANY of its patterns match). It holds the files
+          # that change what the checks ARE rather than what they check:
+          #   * this workflow and the runner — an edit to either must exercise the checks it
+          #     defines rather than path-filter straight past them;
+          #   * the formatter/linter/tsconfig — one edit changes the verdict for every file in
+          #     the repo, so it cannot be allowed to skip;
+          #   * the root package.json — it defines every script the runner invokes;
+          #   * bun.lock — the installed tree is an input to test and typecheck.
+          filters: |
+            global: &global
+              - '.github/workflows/ci.yml'
+              - 'scripts/ci-checks.ts'
+              - 'scripts/ci-checks/**'
+              - '.oxfmtrc.json'
+              - '.oxlintrc.json'
+              - 'tsconfig.json'
+              - 'package.json'
+              - 'bun.lock'
+            web:
+              - *global
+              - 'apps/web/**'
+              - 'packages/**'
+            api:
+              - *global
+              - 'apps/api/**'
+              - 'packages/**'
+            shared:
+              - *global
+              - 'packages/shared/**'
+            deps:
+              - *global
+              - '**/package.json'
+              - 'scripts/check-pinned-deps.ts'
+
+      # The single "is there anything to do" predicate. Every step below is gated on it, so a
+      # docs-only PR pays for a checkout and nothing else.
+      - name: Decide whether to build an environment
+        id: gate
+        env:
+          WEB: ${{ steps.filter.outputs.web }}
+          API: ${{ steps.filter.outputs.api }}
+          SHARED: ${{ steps.filter.outputs.shared }}
+          DEPS: ${{ steps.filter.outputs.deps }}
+        run: |
+          if [ "$WEB" = "true" ] || [ "$API" = "true" ] || [ "$SHARED" = "true" ] \
+            || [ "$DEPS" = "true" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "No app, package or dependency paths changed — nothing to check." \
+              >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # `changeset status --since=origin/<base>` needs the base branch to exist locally. checkout
+      # fetches the PR ref, not the base, even at fetch-depth: 0.
+      - name: Fetch base branch (for the changeset advisory)
+        if: ${{ steps.gate.outputs.run == 'true' && github.event_name == 'pull_request' }}
+        run: git fetch origin ${{ github.base_ref }}
+
+      - uses: oven-sh/setup-bun@v2
+        if: ${{ steps.gate.outputs.run == 'true' }}
+        with:
+          # Pinned, like every dependency in this repo (scripts/check-pinned-deps.ts). A floating
+          # bun version means CI can break with no commit to blame it on.
+          bun-version: 1.3.14
+
+      # UNGUARDED, unlike the reference repos this was ported from. Theirs wrap this in
+      # `runner.environment == 'github-hosted'` because their self-hosted box already has these
+      # directories warm on local disk, where actions/cache is pure wasted tar/untar against
+      # GitHub's cache service. ubuntu-latest starts cold every single time, so here the cache is
+      # straightforwardly worth it and the guard would be cargo-culted overhead.
+      - name: Cache bun install cache
+        if: ${{ steps.gate.outputs.run == 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          # A stale-but-close cache still saves most of the download, and --frozen-lockfile
+          # guarantees the resolved tree is identical either way.
+          restore-keys: |
+            bun-${{ runner.os }}-
+
+      - name: Install dependencies
+        if: ${{ steps.gate.outputs.run == 'true' }}
+        # A plain one-shot install, deliberately. hd-chat-app wraps this in a 3-attempt retry loop;
+        # that exists for a self-hosted NUC on a flaky 5G uplink that drops a download every few
+        # runs. On GitHub-hosted runners a failed install is a real signal — a bad lockfile, a
+        # yanked package, an npm outage — and retrying it three times just turns a fast, honest
+        # failure into a slow, confusing one. Do not port the retry loop here.
+        run: bun install --frozen-lockfile
+
+      # Every check, as processes inside this one job. Per-check red/green, the summary table and
+      # the annotations all come from here — see the file's header for why.
+      - name: Run checks
+        if: ${{ steps.gate.outputs.run == 'true' }}
+        env:
+          CHANGED_WEB: ${{ steps.filter.outputs.web }}
+          CHANGED_API: ${{ steps.filter.outputs.api }}
+          CHANGED_SHARED: ${{ steps.filter.outputs.shared }}
+          CHANGED_DEPS: ${{ steps.filter.outputs.deps }}
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: bun run scripts/ci-checks.ts
+
+      # The runner replays every log into the job output already; this is for the cases where that
+      # is not enough — a truncated job log, or a failure you want to grep offline. Failure-only,
+      # short retention, and `ignore` so a job that died before writing any logs does not fail a
+      # second time on the upload.
+      - name: Upload check logs
+        if: ${{ failure() && steps.gate.outputs.run == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-logs
+          path: .ci-logs/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # THE single status to mark required in branch protection. Never mark `ci` itself: it is
+  # path-gated, and this job exists precisely so that a skipped `ci` still reports a green gate.
+  ci-ok:
+    needs: [ci]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # Driven off `needs` itself rather than a hand-listed set of job names, so any job added to
+      # the array above is automatically required here — no second place to keep in sync, and no
+      # class of "required job silently dropped from the gate" bug. Skipped jobs count as success;
+      # only failure or cancellation fails the gate.
+      - name: Verify no required job failed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          if echo "$NEEDS" | jq -e 'any(.[]; .result == "failure" or .result == "cancelled")' >/dev/null; then
+            echo "A required job did not pass."
+            exit 1
+          fi
+          echo "All required jobs passed or were skipped."

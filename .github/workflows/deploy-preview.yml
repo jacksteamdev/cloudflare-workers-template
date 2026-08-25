@@ -1,0 +1,507 @@
+# PR preview tier. Every same-repo PR gets its own throwaway stack:
+#
+#   myapp-pr-<n>          a fresh D1 database, migrated from empty and seeded from a committed file
+#   myapp-api-pr-<n>      a real deploy of the api Worker, bound to that database
+#   pr-<n>-myapp-staging  a 0%-traffic VERSION of the staging web Worker, its API service binding
+#                         repointed at the per-PR api Worker
+#
+# Only the web Worker gets a URL. The api Worker keeps `workers_dev: false` / `preview_urls: false`
+# and is reachable exclusively through the service binding, exactly as in production.
+#
+# `wrangler versions upload` banks a previewable version without disturbing what staging is serving.
+# `--preview-alias pr-<n>` mints a STABLE host that re-points to the newest version on each push, so
+# the URL in the PR comment stays valid for the PR's lifetime instead of changing per commit.
+#
+# Two things wrangler cannot do from the CLI make this whole tier possible, and both are handled by
+# scripts/preview-config.ts: overriding a service binding's target, and overriding a D1 database_id.
+#
+# Fork PRs are deferred: GitHub withholds secrets from fork-originated PRs, so there is no Cloudflare
+# token to deploy with. The tier goes inert and says so — see the `e2e-ok` job at the bottom.
+name: Deploy preview
+
+# NO workflow-level `paths:` — deliberately, and this is the one place it matters.
+#
+# `e2e-ok` below is the REQUIRED status check for this repo. GitHub treats a workflow skipped by a
+# path filter as "check never reported", which branch protection shows as permanently pending: a
+# docs-only PR would be unmergeable forever. (yosoy hit exactly this and gates ci.yml in-job for the
+# same reason.) So the workflow always starts, the path list lives in the `filter` step below, and a
+# non-matching PR costs one ~15-second job instead of blocking the merge box.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: write
+  deployments: write
+
+# Supersede an in-flight preview when a new commit lands. A cancelled run can leave a half-created
+# D1 behind; that is what d1-sweeper.yml is for, and why the create step below is idempotent.
+concurrency:
+  group: deploy-preview-${{ github.event.number }}
+  cancel-in-progress: true
+
+env:
+  # The template's placeholder token. Renaming the project is one find-and-replace of `myapp`.
+  APP: myapp
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    # Covers install + build + D1 create/migrate/seed + two wrangler deploys + Playwright, cold.
+    timeout-minutes: 30
+    outputs:
+      enabled: ${{ steps.guard.outputs.enabled }}
+      reason: ${{ steps.guard.outputs.reason }}
+      e2e: ${{ steps.e2e.outcome }}
+      url: ${{ steps.upload.outputs.url }}
+    steps:
+      # Changed-path gate, in-job (see the header). Uses the PR files API when the repo is not yet
+      # checked out, so this runs before the ~40s checkout and costs nothing on a docs-only PR.
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            preview:
+              - 'apps/**'
+              - 'packages/**'
+              - 'bun.lock'
+              - '.github/workflows/deploy-preview.yml'
+
+      # The fork/token check is a STEP, not a job. Secrets cannot be referenced in a job-level `if:`,
+      # which is the usual excuse for a separate `guard` job — but GitHub bills per job rounded up to
+      # the whole minute, so a job would cost a full minute for one shell conditional. As a step it
+      # is free, and every step below gates on its output, preserving SKIP (not fail) semantics.
+      - name: Guard (matching paths, same-repo PR, Cloudflare token?)
+        id: guard
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+          PATHS: ${{ steps.filter.outputs.preview }}
+        run: |
+          set -euo pipefail
+          if [ "$PATHS" != "true" ]; then
+            REASON="no deployable paths changed (nothing under apps/, packages/ or bun.lock)"
+          elif [ "$SAME_REPO" != "true" ]; then
+            REASON="this PR comes from a fork, and GitHub withholds the Cloudflare token from forks"
+          elif [ -z "$CF_TOKEN" ]; then
+            REASON="the CLOUDFLARE_API_TOKEN secret is not set on this repository"
+          else
+            REASON=""
+          fi
+          if [ -z "$REASON" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Preview tier inert — ${REASON}."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "reason=${REASON}" >> "$GITHUB_OUTPUT"
+
+      # Native GitHub Deployment chip: an always-visible, auto-updating signal next to the merge box,
+      # with no notification noise. Created FIRST and marked in_progress so it shows yellow for the
+      # whole build, then reconciled by the finalize step on `always()`. Per-PR environment `pr-<n>`
+      # (mirroring --preview-alias) so one PR's deploy never auto-inactivates another's live chip.
+      - name: Start deployment
+        id: start
+        if: ${{ steps.guard.outputs.enabled == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        # Best-effort: the chip is a nicety and a Deployments-API hiccup must never fail a real
+        # deploy. No `-e`; every gh call is individually guarded.
+        run: |
+          set -uo pipefail
+          # required_contexts: [] so the deployment does not wait on CI checks; transient_environment
+          # so GitHub treats pr-<n> as ephemeral and inactivates it cleanly on close.
+          DEPLOY_ID=$(gh api -X POST "repos/${REPO}/deployments" --jq '.id' --input - <<EOF || true
+          {
+            "ref": "${SHA}",
+            "environment": "pr-${PR}",
+            "auto_merge": false,
+            "required_contexts": [],
+            "transient_environment": true,
+            "production_environment": false,
+            "description": "Preview deploy for PR #${PR}"
+          }
+          EOF
+          )
+          if [ -n "${DEPLOY_ID:-}" ] && [ "$DEPLOY_ID" != "null" ]; then
+            echo "deployment_id=${DEPLOY_ID}" >> "$GITHUB_OUTPUT"
+            gh api -X POST "repos/${REPO}/deployments/${DEPLOY_ID}/statuses" --input - >/dev/null <<EOF || echo "::notice::could not set in_progress status"
+          { "state": "in_progress", "description": "Building preview…" }
+          EOF
+          else
+            echo "::warning::Could not create the preview deployment chip; continuing with the deploy."
+          fi
+
+      - uses: actions/checkout@v6
+        if: ${{ steps.guard.outputs.enabled == 'true' }}
+
+      - uses: oven-sh/setup-bun@v2
+        if: ${{ steps.guard.outputs.enabled == 'true' }}
+        with:
+          bun-version: 1.3.14
+
+      # Wrangler runs under NODE, not bun. On Linux with bun 1.3.14 wrangler silently self-exits on
+      # its first Cloudflare API call — no stderr, nothing in its own log file (yosoy diagnosed this
+      # 2026-07-20 via strace: a deliberate exit_group(1) mid-request). Under node the identical
+      # command works. Everything else here stays on bun; only wrangler needs node.
+      #
+      # Hence `npx wrangler`, never `bunx wrangler`, at every call site below. `npx` resolves
+      # node_modules/.bin/wrangler first, so it runs the exact pinned version from bun.lock rather
+      # than fetching a floating one from npm.
+      - uses: actions/setup-node@v5
+        if: ${{ steps.guard.outputs.enabled == 'true' }}
+        with:
+          node-version: 22
+
+      - name: Install
+        if: ${{ steps.guard.outputs.enabled == 'true' }}
+        run: bun install --frozen-lockfile
+
+      - name: Build
+        if: ${{ steps.guard.outputs.enabled == 'true' }}
+        run: bun run build
+
+      # Idempotent by construction: a re-run (new push, manual re-run, or a run that was cancelled
+      # mid-flight by the concurrency group) must reuse the PR's existing database, not fail on a
+      # name collision and not orphan a second one.
+      - name: Create or reuse the per-PR D1 database
+        id: d1
+        if: ${{ steps.guard.outputs.enabled == 'true' }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PR: ${{ github.event.number }}
+        run: |
+          set -euo pipefail
+          DB_NAME="${APP}-pr-${PR}"
+
+          # Tolerant of the two shapes `d1 list --json` has shipped (a bare array, or an envelope
+          # with .result) and of the id field being called uuid on one and database_id on another.
+          lookup() {
+            npx wrangler d1 list --json 2>/dev/null | jq -r --arg n "$DB_NAME" '
+              (if type == "object" then (.result // .databases // []) else . end)
+              | .[] | select(.name == $n) | (.uuid // .database_id // .id) // empty
+            ' | head -n1
+          }
+
+          DB_ID="$(lookup || true)"
+          if [ -n "$DB_ID" ]; then
+            echo "Reusing existing D1 ${DB_NAME} (${DB_ID})."
+          else
+            echo "Creating D1 ${DB_NAME}…"
+            # A concurrent re-run may win the race and create it first; that is success, not failure.
+            npx wrangler d1 create "$DB_NAME" \
+              || echo "::notice::d1 create exited non-zero — assuming a concurrent run created it."
+            # D1 creation is NOT read-your-writes consistent: the database can be missing from
+            # `d1 list` for several seconds after create returns. Poll instead of trusting the
+            # first answer, or the migration step below runs against an empty database_id.
+            for attempt in 1 2 3 4 5 6 7 8 9 10; do
+              DB_ID="$(lookup || true)"
+              if [ -n "$DB_ID" ]; then
+                echo "Resolved ${DB_NAME} to ${DB_ID} on attempt ${attempt}."
+                break
+              fi
+              echo "d1 list has not caught up (attempt ${attempt}/10); sleeping 3s…"
+              sleep 3
+            done
+          fi
+
+          if [ -z "$DB_ID" ]; then
+            echo "::error::Could not resolve a database id for ${DB_NAME} after creating it."
+            exit 1
+          fi
+          echo "db_name=${DB_NAME}" >> "$GITHUB_OUTPUT"
+          echo "db_id=${DB_ID}" >> "$GITHUB_OUTPUT"
+
+      # The patched config is what makes the rest of this job point at the PR's own resources.
+      # --env staging because named environments do NOT inherit bindings: whatever `env.staging`
+      # declares is all that `--env staging` gets, so the D1 entry to rewrite lives there. It also
+      # means the preview inherits staging's R2 bucket rather than production's, which is what we
+      # want — see the MEDIA_PREFIX note on the deploy step.
+      - name: Patch the api config for this PR
+        id: apicfg
+        if: ${{ steps.guard.outputs.enabled == 'true' }}
+        env:
+          PR: ${{ github.event.number }}
+          DB_ID: ${{ steps.d1.outputs.db_id }}
+          DB_NAME: ${{ steps.d1.outputs.db_name }}
+        run: |
+          set -euo pipefail
+          CFG="$(bun run scripts/preview-config.ts \
+            --config apps/api/wrangler.jsonc \
+            --env staging \
+            --name "${APP}-api-pr-${PR}" \
+            --d1-id "$DB_ID" \
+            --d1-name "$DB_NAME")"
+          echo "path=${CFG}" >> "$GITHUB_OUTPUT"
+          echo "::group::patched apps/api config"
+          cat "$CFG"
+          echo "::endgroup::"
+
+      # Migrate from EMPTY, every time, then apply the committed seed.
+      #
+      # Why a committed seed file and never a clone of staging:
+      #   * deterministic — the same PR gets the same fixtures on every re-run, so a flaky e2e is a
+      #     real bug rather than "staging happened to contain something odd today"
+      #   * reviewable — the fixtures move in the diff, next to the code that depends on them
+      #   * cheap — D1's tightest meter is rows written; a `d1 export` of staging replayed through
+      #     `d1 execute` bills every single row, per PR, per re-run
+      #   * it exercises the whole migration chain from zero on every PR, which is the one thing a
+      #     clone can never test — a migration that only works against an already-migrated database
+      #     would sail through
+      # And the safety argument: cloning drags real staging data into a weaker environment whose URL
+      # is posted publicly on the PR.
+      - name: Migrate and seed the preview database
+        if: ${{ steps.guard.outputs.enabled == 'true' }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          API_CFG: ${{ steps.apicfg.outputs.path }}
+        # GitHub Actions sets CI=true, which puts wrangler in non-interactive mode: the --remote
+        # confirmation prompts auto-answer instead of hanging the job.
+        run: |
+          set -euo pipefail
+          npx wrangler d1 migrations apply DB --remote --env staging --config "$API_CFG"
+          if [ -f apps/api/seed.sql ]; then
+            npx wrangler d1 execute DB --remote --env staging --config "$API_CFG" \
+              --file=apps/api/seed.sql
+            echo "Applied apps/api/seed.sql."
+          else
+            echo "::notice::apps/api/seed.sql not present — the preview database has schema only."
+          fi
+
+      # R2 deliberately stays the STAGING bucket. A per-PR bucket would be a fourth resource to
+      # create, track and reap, and R2 has no per-PR isolation worth that cost. Instead the api's
+      # storage helper prefixes every key with MEDIA_PREFIX, so a PR's objects are namespaced under
+      # `pr-<n>/` and pr-close-cleanup.yml can delete the whole prefix in one call.
+      #
+      # `--var` is used rather than another preview-config.ts patch precisely because wrangler DOES
+      # expose it on the CLI; the script exists only for the overrides wrangler cannot express.
+      # CLI vars merge over the config's `vars`, so the environment's other variables survive.
+      - name: Deploy the per-PR api Worker
+        if: ${{ steps.guard.outputs.enabled == 'true' }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          API_CFG: ${{ steps.apicfg.outputs.path }}
+          PR: ${{ github.event.number }}
+        run: |
+          set -euo pipefail
+          npx wrangler deploy --env staging --config "$API_CFG" \
+            --var "MEDIA_PREFIX:pr-${PR}/"
+          echo "Deployed ${APP}-api-pr-${PR} (media keys namespaced under pr-${PR}/)."
+
+      # The web side is a VERSION upload, not a deploy: `myapp-staging` keeps serving whatever it was
+      # serving, and this just banks a previewable version behind the pr-<n> alias.
+      #
+      # NOTE: `env.staging` must set `workers_dev: true` in apps/web/wrangler.jsonc. Without it the
+      # environment has no workers.dev subdomain, wrangler emits no preview URL, and the extraction
+      # below fails with nothing useful to say.
+      #
+      # The Worker NAME is deliberately not patched here — only the API service binding. Renaming
+      # would upload a version of some other Worker and the alias would attach to the wrong thing.
+      - name: Upload the web preview version
+        id: upload
+        if: ${{ steps.guard.outputs.enabled == 'true' }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PR: ${{ github.event.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          WEB_CFG="$(bun run scripts/preview-config.ts \
+            --config apps/web/wrangler.jsonc \
+            --env staging \
+            --api-service "${APP}-api-pr-${PR}")"
+          echo "::group::patched apps/web config"
+          cat "$WEB_CFG"
+          echo "::endgroup::"
+
+          # The capture has to survive a wrangler failure: under `set -e` a failing $() aborts the
+          # script BEFORE the echo, swallowing wrangler's stderr and leaving a bare "exit code 1"
+          # with no diagnostics. Disarm -e around the capture, always echo, then fail deliberately.
+          set +e
+          OUT=$(npx wrangler versions upload --env staging --config "$WEB_CFG" \
+            --preview-alias "pr-${PR}" \
+            --message "preview pr-${PR} (${SHA})" 2>&1)
+          RC=$?
+          set -e
+          echo "$OUT"
+          if [ "$RC" -ne 0 ]; then
+            echo "::error::wrangler versions upload exited ${RC} — output above."
+            exit "$RC"
+          fi
+
+          # Pin the extraction to the ALIAS host; wrangler also prints a per-version host, which
+          # changes on every push and is not the URL we want in the PR comment.
+          URL=$(echo "$OUT" | grep -oE "https://pr-${PR}-[a-z0-9.-]+\.workers\.dev" | head -n1)
+          if [ -z "$URL" ]; then
+            echo "::error::Could not extract the aliased preview URL. Does env.staging set workers_dev: true?"
+            exit 1
+          fi
+          echo "url=${URL}" >> "$GITHUB_OUTPUT"
+
+      # Playwright lives HERE and not in ci.yml on purpose: e2e is only meaningful against a real
+      # deployed stack — real Workers, a real service binding, a real D1 — and a PR preview is the
+      # only place that exists before merge. Running it in ci.yml would mean either mocking the
+      # edge or pointing every PR at staging.
+      - name: Install Playwright browsers
+        if: ${{ steps.guard.outputs.enabled == 'true' }}
+        # bunx resolves node_modules/.bin first, so this is the version pinned in apps/web, not a
+        # floating fetch from npm.
+        run: bunx playwright install --with-deps chromium
+
+      - name: Run e2e against the preview
+        id: e2e
+        if: ${{ steps.guard.outputs.enabled == 'true' }}
+        env:
+          BASE_URL: ${{ steps.upload.outputs.url }}
+        run: bun run test:e2e
+
+      # ONE pinned comment, found by marker and updated in place, so a ten-push PR does not
+      # accumulate ten stale preview comments. Runs on `always()` because the resource names are
+      # exactly what a reviewer needs when e2e went red.
+      - name: Comment the preview details on the PR
+        if: ${{ always() && steps.guard.outputs.enabled == 'true' && steps.upload.outputs.url != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.number }}
+          URL: ${{ steps.upload.outputs.url }}
+          DB_NAME: ${{ steps.d1.outputs.db_name }}
+          E2E: ${{ steps.e2e.outcome }}
+        # Best-effort: the Deployment chip already carries the URL, so a flaky GitHub API response
+        # must not turn a good preview red. No `-e`; each API call is guarded.
+        run: |
+          set -uo pipefail
+          MARKER="<!-- ${APP}-preview -->"
+          case "$E2E" in
+            success) E2E_LINE="✅ e2e passed against this preview." ;;
+            failure) E2E_LINE="❌ e2e failed against this preview — see the job log." ;;
+            *)       E2E_LINE="⏭️ e2e did not run (${E2E})." ;;
+          esac
+
+          BODY="${MARKER}
+          🌿 **Preview for this PR**
+
+          | | |
+          | --- | --- |
+          | Preview URL | ${URL} |
+          | api Worker | \`${APP}-api-pr-${PR}\` |
+          | D1 database | \`${DB_NAME}\` |
+          | R2 key prefix | \`pr-${PR}/\` (in the staging bucket) |
+
+          ${E2E_LINE}
+
+          _All four are deleted when this PR closes._"
+
+          # `|| true` on the lookup: a transient non-JSON response must not abort the step. An empty
+          # id just means "create"; a failed create logs a notice and the next push reconciles.
+          CID=$(gh api "repos/${REPO}/issues/${PR}/comments" --paginate \
+            --jq "map(select(.body | contains(\"${MARKER}\"))) | first | .id // empty" || true)
+          if [ -n "$CID" ]; then
+            gh api -X PATCH "repos/${REPO}/issues/comments/${CID}" -f body="$BODY" >/dev/null \
+              && echo "Updated preview comment ${CID}." \
+              || echo "::notice::could not update the preview comment (the chip still has the URL)"
+          else
+            gh pr comment "$PR" --repo "$REPO" --body "$BODY" \
+              && echo "Created the preview comment." \
+              || echo "::notice::could not create the preview comment (the chip still has the URL)"
+          fi
+
+      # Reconcile the chip however the job ended. `always()` covers success, failure AND
+      # cancellation (the concurrency group cancels superseded runs on every push), so a cancelled
+      # run never strands a ghost yellow "deploying" chip next to the merge box.
+      - name: Finalize deployment status
+        if: ${{ always() && steps.start.outputs.deployment_id != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          DEPLOY_ID: ${{ steps.start.outputs.deployment_id }}
+          URL: ${{ steps.upload.outputs.url }}
+          UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
+        run: |
+          set -uo pipefail
+          if [ "$UPLOAD_OUTCOME" = "success" ] && [ -n "${URL:-}" ]; then
+            gh api -X POST "repos/${REPO}/deployments/${DEPLOY_ID}/statuses" --input - >/dev/null <<EOF || echo "::notice::could not set success status"
+          { "state": "success", "environment_url": "${URL}", "auto_inactive": true, "description": "Preview ready" }
+          EOF
+            echo "Marked deployment ${DEPLOY_ID} success → ${URL}"
+          else
+            gh api -X POST "repos/${REPO}/deployments/${DEPLOY_ID}/statuses" --input - >/dev/null <<EOF || echo "::notice::could not set failure status"
+          { "state": "failure", "description": "Preview deploy did not complete (upload outcome: ${UPLOAD_OUTCOME})" }
+          EOF
+            echo "Marked deployment ${DEPLOY_ID} failure (upload outcome: ${UPLOAD_OUTCOME})"
+          fi
+
+  # THE REQUIRED STATUS CHECK. Mark this one, and only this one, as required in branch protection.
+  #
+  # Why it exists: branch protection treats a SKIPPED required check as passing. If `deploy` were
+  # marked required directly, then any PR where the tier went inert — a missing token, a fork, a
+  # docs-only diff — would sail through the merge box with no e2e having run at all, silently.
+  # This job always runs, and either confirms e2e passed or NAMES the reason it did not, in public,
+  # on the PR. A skip becomes a visible decision instead of an absence.
+  e2e-ok:
+    needs: [deploy]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify e2e ran, or say why it did not
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.number }}
+          ENABLED: ${{ needs.deploy.outputs.enabled }}
+          REASON: ${{ needs.deploy.outputs.reason }}
+          E2E: ${{ needs.deploy.outputs.e2e }}
+          DEPLOY_RESULT: ${{ needs.deploy.result }}
+        run: |
+          set -uo pipefail
+          MARKER="<!-- ${APP}-preview-gate -->"
+
+          # Best-effort, and it genuinely cannot work on a fork PR: GITHUB_TOKEN is downgraded to
+          # read-only for fork-originated `pull_request` events, so the comment 403s for exactly the
+          # case the tier is most likely to be inert. That is why the same text also goes to the job
+          # summary, which always works.
+          say() {
+            echo "$1" >> "$GITHUB_STEP_SUMMARY"
+            BODY="${MARKER}
+          ${1}"
+            CID=$(gh api "repos/${REPO}/issues/${PR}/comments" --paginate \
+              --jq "map(select(.body | contains(\"${MARKER}\"))) | first | .id // empty" || true)
+            if [ -n "$CID" ]; then
+              gh api -X PATCH "repos/${REPO}/issues/comments/${CID}" -f body="$BODY" >/dev/null \
+                || echo "::notice::could not update the gate comment (see the job summary)"
+            else
+              gh pr comment "$PR" --repo "$REPO" --body "$BODY" >/dev/null \
+                || echo "::notice::could not post the gate comment (expected on fork PRs)"
+            fi
+          }
+
+          case "$ENABLED" in
+            false)
+              echo "::notice::Preview tier inert — ${REASON}."
+              say "⏭️ **No e2e ran for this PR.** The preview tier was inert because ${REASON}. This is a deliberate skip, not a passing test run."
+              exit 0
+              ;;
+            true)
+              if [ "$DEPLOY_RESULT" = "success" ] && [ "$E2E" = "success" ]; then
+                say "✅ **e2e passed** against this PR's preview deploy."
+                exit 0
+              fi
+              echo "::error::Preview deploy result=${DEPLOY_RESULT}, e2e outcome=${E2E}."
+              exit 1
+              ;;
+            *)
+              # An empty verdict means the deploy job died before its guard step ran (runner
+              # failure, cancellation, a syntax error above). Never pass on an unknown: that is the
+              # precise hole this job exists to close.
+              echo "::error::The deploy job reported no guard verdict (result: ${DEPLOY_RESULT}). Refusing to pass."
+              exit 1
+              ;;
+          esac

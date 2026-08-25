@@ -1,0 +1,249 @@
+# Close-time janitor for the PR preview tier.
+#
+# GitHub cancels nothing when a PR closes, so an in-flight deploy-preview run keeps burning a runner
+# — and, worse, keeps CREATING Cloudflare resources for a PR that no longer exists. And nothing on
+# Cloudflare's side is transient: deploy-preview.yml leaves behind a Worker, a D1 database, a set of
+# R2 objects and a GitHub Deployment per PR, all of which live forever unless something reaps them.
+# This is that something. It fires on any close — merged or abandoned; the checks are moot either
+# way once the PR is shut.
+#
+# EVERY deletion here is best-effort: a resource that is already gone is SUCCESS, not failure, and
+# one failed deletion must never abort the remaining four. But every outcome is logged explicitly
+# and summarised at the end, because d1-sweeper.yml exists precisely to catch what this workflow
+# misses — and a deletion that fails silently is exactly how databases leak past both of them.
+name: PR close cleanup
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  actions: write # gh run cancel
+  deployments: write # inactivate the pr-<n> deployments
+  contents: read # checkout, for the pinned wrangler in node_modules
+
+# Never cancel a cleanup in progress: a half-run janitor is how resources leak.
+concurrency:
+  group: pr-close-cleanup-${{ github.event.number }}
+  cancel-in-progress: false
+
+env:
+  APP: myapp
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # Cancel the PR's in-flight runs. Keyed on the PR HEAD branch and never on `main` — a merge's
+      # post-merge deploy run is keyed to main and MUST survive this. Our own run id is skipped.
+      # `status != completed` catches every non-terminal state (in_progress / queued / waiting /
+      # requested); already-cancelled runs are `completed`, so they are excluded.
+      - name: Cancel in-flight runs for this PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          HEAD_REF: ${{ github.head_ref }}
+          SELF: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HEAD_REF:-}" ] || [ "$HEAD_REF" = "main" ]; then
+            echo "::notice::Refusing to cancel runs for branch '${HEAD_REF:-<empty>}'."
+            exit 0
+          fi
+          gh run list --repo "$REPO" --branch "$HEAD_REF" --limit 100 --json databaseId,status \
+            --jq '.[] | select(.status != "completed") | .databaseId' \
+            | while read -r id; do
+                [ -z "$id" ] && continue
+                [ "$id" = "$SELF" ] && continue
+                if gh run cancel "$id" --repo "$REPO" 2>/dev/null; then
+                  echo "Cancelled run ${id}."
+                else
+                  echo "::notice::Could not cancel run ${id} (it may have just finished)."
+                fi
+              done
+
+      # Mark every pr-<n> deployment inactive so the chip greys out — nothing supersedes it on close,
+      # so `auto_inactive` never fires on its own. Then best-effort DELETE the environment to drop it
+      # from the repo's Environments list; that needs repo-admin, which GITHUB_TOKEN does NOT carry,
+      # so it will normally 403. The inactivate above is the real cleanup; the delete is a bonus that
+      # only takes effect under a token that has admin.
+      - name: Retire the preview deployments
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.number }}
+        run: |
+          set -uo pipefail
+          STATUS='{ "state": "inactive", "description": "PR closed" }'
+          COUNT=0
+          # Process substitution keeps the loop in this shell, so COUNT survives it.
+          while read -r id; do
+            [ -z "$id" ] && continue
+            if printf '%s' "$STATUS" \
+              | gh api -X POST "repos/${REPO}/deployments/${id}/statuses" --input - >/dev/null 2>&1
+            then
+              COUNT=$((COUNT + 1))
+            else
+              echo "::notice::Could not inactivate deployment ${id}."
+            fi
+          done < <(gh api "repos/${REPO}/deployments?environment=pr-${PR}" --paginate --jq '.[].id' 2>/dev/null || true)
+          echo "Inactivated ${COUNT} deployment(s) for pr-${PR}."
+
+          if gh api -X DELETE "repos/${REPO}/environments/pr-${PR}" >/dev/null 2>&1; then
+            echo "Deleted environment pr-${PR}."
+          else
+            echo "::notice::Could not delete environment pr-${PR} (expected: GITHUB_TOKEN lacks repo-admin). Deployments left inactive."
+          fi
+
+      # Everything below needs Cloudflare credentials. Fork PRs never had them, so they never created
+      # anything either — going inert here is correct, not a gap.
+      - name: Guard (Cloudflare token present?)
+        id: guard
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          if [ -n "$CF_TOKEN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::CLOUDFLARE_API_TOKEN unset — nothing was ever created for this PR, so nothing to reap."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v6
+        if: ${{ steps.guard.outputs.enabled == 'true' }}
+
+      - uses: oven-sh/setup-bun@v2
+        if: ${{ steps.guard.outputs.enabled == 'true' }}
+        with:
+          bun-version: 1.3.14
+
+      # Wrangler runs under NODE, not bun: on Linux with bun 1.3.14 wrangler silently self-exits on
+      # its first Cloudflare API call — no stderr, no log (yosoy, 2026-07-20, diagnosed via strace:
+      # a deliberate exit_group(1) mid-request). So `npx wrangler`, never `bunx wrangler`. `npx`
+      # picks up node_modules/.bin/wrangler, i.e. the version pinned in bun.lock.
+      - uses: actions/setup-node@v5
+        if: ${{ steps.guard.outputs.enabled == 'true' }}
+        with:
+          node-version: 22
+
+      - name: Install
+        if: ${{ steps.guard.outputs.enabled == 'true' }}
+        run: bun install --frozen-lockfile
+
+      - name: Delete the per-PR api Worker
+        id: worker
+        if: ${{ steps.guard.outputs.enabled == 'true' }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PR: ${{ github.event.number }}
+        # No `-e`: a Worker that is already gone (a re-run, or a PR whose deploy never got this far)
+        # must leave this step green.
+        run: |
+          set -uo pipefail
+          WORKER="${APP}-api-pr-${PR}"
+          # `--name` alone, with no --config: the committed config would resolve to the STAGING
+          # Worker's name via env.staging, and deleting that would be a very bad afternoon.
+          # CI=true puts wrangler in non-interactive mode, so the confirmation prompt auto-answers.
+          if npx wrangler delete --name "$WORKER" 2>&1; then
+            echo "outcome=deleted" >> "$GITHUB_OUTPUT"
+            echo "Deleted Worker ${WORKER}."
+          else
+            echo "outcome=absent-or-failed" >> "$GITHUB_OUTPUT"
+            echo "::notice::Worker ${WORKER} not deleted (already gone, or the API refused). d1-sweeper will not catch this — check manually if it recurs."
+          fi
+
+      - name: Delete the per-PR D1 database
+        id: d1
+        if: ${{ steps.guard.outputs.enabled == 'true' }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PR: ${{ github.event.number }}
+        run: |
+          set -uo pipefail
+          DB_NAME="${APP}-pr-${PR}"
+          # `-y` skips the confirmation prompt. Retried without it if this wrangler build does not
+          # know the flag — an unrecognised argument would otherwise look identical to "the database
+          # was already gone", which is the one confusion this whole file is written to avoid.
+          if npx wrangler d1 delete "$DB_NAME" -y 2>&1 || npx wrangler d1 delete "$DB_NAME" 2>&1; then
+            echo "outcome=deleted" >> "$GITHUB_OUTPUT"
+            echo "Deleted D1 ${DB_NAME}."
+          else
+            echo "outcome=absent-or-failed" >> "$GITHUB_OUTPUT"
+            echo "::warning::D1 ${DB_NAME} not deleted (already gone, or the API refused). d1-sweeper.yml is the backstop for this case."
+          fi
+
+      # R2 objects are namespaced by key prefix rather than by bucket: the preview shares the staging
+      # bucket and the api Worker writes everything under `pr-<n>/` (deploy-preview.yml passes that
+      # prefix as the MEDIA_PREFIX var). So cleanup is a prefix delete, not a bucket delete.
+      #
+      # Wrangler has no `r2 object list`, so this uses the Cloudflare REST API directly. The token
+      # needs the "Workers R2 Storage: Edit" permission; without it the calls 4xx and the step logs
+      # a warning rather than failing the run.
+      - name: Delete the per-PR R2 key prefix
+        id: r2
+        if: ${{ steps.guard.outputs.enabled == 'true' }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PR: ${{ github.event.number }}
+        run: |
+          set -uo pipefail
+          # Read the staging bucket name out of the committed config rather than hardcoding it here,
+          # so renaming the bucket in apps/api/wrangler.jsonc does not silently orphan every prefix.
+          # preview-config.ts with no patches is just a JSONC→JSON normaliser, which is what jq needs.
+          CFG="$(bun run scripts/preview-config.ts --config apps/api/wrangler.jsonc)" || CFG=""
+          BUCKET=""
+          if [ -n "$CFG" ]; then
+            BUCKET=$(jq -r '
+              (.env.staging.r2_buckets // .r2_buckets // [])[]
+              | select(.binding == "MEDIA") | .bucket_name // empty
+            ' "$CFG" | head -n1)
+          fi
+          if [ -z "$BUCKET" ]; then
+            echo "outcome=no-bucket" >> "$GITHUB_OUTPUT"
+            echo "::warning::Could not resolve the staging MEDIA bucket from apps/api/wrangler.jsonc — pr-${PR}/ objects left in place."
+            exit 0
+          fi
+
+          BASE="https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/r2/buckets/${BUCKET}/objects"
+          AUTH="Authorization: Bearer ${CLOUDFLARE_API_TOKEN}"
+          # The prefix must end in "/" for prefix-delete mode; %2F because it goes in a query string.
+          PREFIX="pr-${PR}%2F"
+
+          # Count first, purely so the log says what was actually removed. A janitor that prints
+          # nothing is indistinguishable from a janitor that did nothing.
+          LISTED=$(curl -sS -H "$AUTH" "${BASE}?prefix=${PREFIX}&per_page=1000" \
+            | jq '(.result // []) | length' 2>/dev/null || echo "?")
+          echo "Found ${LISTED} object(s) under pr-${PR}/ in ${BUCKET}."
+
+          RESP=$(curl -sS -X DELETE -H "$AUTH" "${BASE}?prefix=${PREFIX}" || echo '{"success":false}')
+          if echo "$RESP" | jq -e '.success == true' >/dev/null 2>&1; then
+            echo "outcome=deleted" >> "$GITHUB_OUTPUT"
+            echo "Deleted the pr-${PR}/ prefix from ${BUCKET}."
+          else
+            echo "outcome=failed" >> "$GITHUB_OUTPUT"
+            echo "::warning::Prefix delete failed for pr-${PR}/ in ${BUCKET}. Response: ${RESP}"
+          fi
+
+      # One place to look. Every leak this tier can produce shows up as a non-"deleted" row here.
+      - name: Summarise
+        if: ${{ always() && steps.guard.outputs.enabled == 'true' }}
+        env:
+          PR: ${{ github.event.number }}
+          WORKER_OUTCOME: ${{ steps.worker.outputs.outcome }}
+          D1_OUTCOME: ${{ steps.d1.outputs.outcome }}
+          R2_OUTCOME: ${{ steps.r2.outputs.outcome }}
+        run: |
+          set -uo pipefail
+          {
+            echo "### PR #${PR} preview cleanup"
+            echo ""
+            echo "| Resource | Outcome |"
+            echo "| --- | --- |"
+            echo "| Worker \`${APP}-api-pr-${PR}\` | ${WORKER_OUTCOME:-skipped} |"
+            echo "| D1 \`${APP}-pr-${PR}\` | ${D1_OUTCOME:-skipped} |"
+            echo "| R2 prefix \`pr-${PR}/\` | ${R2_OUTCOME:-skipped} |"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,222 @@
+# Staging tier. Every push to `main` deploys BOTH Workers to their wrangler `staging` named env —
+# `myapp-api-staging` first, then `myapp-staging` — and then smoke-checks the live front door.
+# CI-orchestrated `wrangler deploy`, NOT Cloudflare's Git integration: what ships is the artifact
+# this run just built from a commit that already passed CI, not whatever Cloudflare's builder made
+# of the branch.
+#
+# THE `guard` JOB IS NOT CEREMONY. `secrets` is not available in a job-level `if:`, so the only way
+# to gate a job on a secret is to read it into an env var inside a step and publish a job output.
+# A freshly-cloned copy of this template has no Cloudflare account, no D1 database and no
+# CLOUDFLARE_API_TOKEN, and a template whose first push to main goes red teaches everyone who uses
+# it that red is normal. So every deploy tier here SKIPS with a `::notice::` and stays green until
+# a human provisions the account — politely inert, never broken.
+name: Deploy staging
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Staging is a moving target by definition: if two pushes land close together, the second one is
+# the one anybody wants to look at. Cancelling mid-flight is safe here in a way it never is for
+# production (see deploy-web.yml / deploy-api.yml, which set `cancel-in-progress: false`).
+concurrency:
+  group: deploy-staging
+  cancel-in-progress: true
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      enabled: ${{ steps.check.outputs.enabled }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - id: check
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          # Assert the configs BEFORE grepping them: `grep -q` on a missing file exits 2, which the
+          # `elif` below would read as "not a placeholder" and flip the guard from inert to
+          # provisioned — i.e. a renamed config would quietly start deploying against nothing. A
+          # missing config is a loud error, never a soft skip.
+          for cfg in apps/api/wrangler.jsonc apps/web/wrangler.jsonc; do
+            if [ ! -f "$cfg" ]; then
+              echo "::error::$cfg is missing — cannot decide whether this repo is provisioned."
+              exit 1
+            fi
+          done
+
+          # Two gates, not one.
+          #   1. No token  → nobody has connected a Cloudflare account yet.
+          #   2. Placeholder D1 id → an account exists but `wrangler d1 create myapp` has not been
+          #      run, so the migration step below would fail against a database that does not exist
+          #      and paint every push to main red until someone noticed.
+          # The grep matches the bare placeholder UUID rather than a `"database_id": "..."` pair on
+          # purpose: this is jsonc run through a formatter, and key/value can legally end up on
+          # separate lines or with different spacing. The all-zero UUID is unambiguous on its own.
+          if [ -z "$CF_TOKEN" ]; then
+            echo "::notice::CLOUDFLARE_API_TOKEN not set — skipping the staging deploy (Cloudflare provisioning pending)."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          elif grep -q '00000000-0000-0000-0000-000000000000' apps/api/wrangler.jsonc; then
+            echo "::notice::apps/api/wrangler.jsonc still carries the placeholder D1 database_id — skipping the staging deploy. Run \`bun run setup\` (or \`npx wrangler d1 create myapp\`) and paste the real id."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  deploy:
+    needs: guard
+    if: ${{ needs.guard.outputs.enabled == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+
+      # Wrangler runs under NODE, not bun. Under bun on Linux wrangler silently self-exits on its
+      # first Cloudflare API call — no stderr, nothing in its own log file (diagnosed 2026-07-20 via
+      # strace: a deliberate exit_group(1) mid-request). Under node the same command works. Build
+      # steps stay on bun; only wrangler needs node, which is why every wrangler invocation below is
+      # `npx wrangler` and never `bunx wrangler`.
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - run: bun install --frozen-lockfile
+
+      # Root build, not a per-app one: `bun run --filter '*' build` walks the workspace dependency
+      # graph, so `@myapp/shared` is built before the two apps that import it. Building only
+      # `apps/web` would compile against whatever `packages/shared/dist` happened to be lying around
+      # — on a clean runner, nothing.
+      - name: Build
+        run: bun run build
+
+      # ---------------------------------------------------------------------------------------
+      # API FIRST. `myapp` (web) is the front door and reaches the API exclusively through its
+      # `API` service binding; `myapp-api` has `workers_dev: false`, `preview_urls: false` and no
+      # route, so it exists only as a binding target. Deploy web first and its binding points at a
+      # Worker that does not exist yet — every request through the front door fails until the next
+      # step finishes. The order below is the whole reason these two live in one workflow instead
+      # of two.
+      # ---------------------------------------------------------------------------------------
+
+      # SCHEMA BEFORE CODE, always. The new Worker may read columns the old schema lacks, so
+      # migrating first is the only ordering where neither half is ever running against the other's
+      # assumptions. It also means a rejected migration aborts the job BEFORE anything is published.
+      - name: Apply D1 migrations (staging, remote)
+        working-directory: apps/api
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+
+          # `--env staging` on the MIGRATION too, not just on the deploy. Without it wrangler
+          # resolves the top-level `DB` binding and this step migrates PRODUCTION from a push to
+          # main — the one mistake in this file that no smoke check downstream could catch.
+          #
+          # Record the pre-migration restore point FIRST. D1 Time Travel can rewind 30 days, but
+          # only if someone knows which bookmark to rewind to, and this run log is the only forensic
+          # trail an unattended deploy leaves behind. Best-effort: failing to READ a bookmark must
+          # not block the migration.
+          echo "Pre-migration D1 restore bookmark (staging):"
+          npx wrangler d1 time-travel info DB --env staging || echo "::warning::could not read the Time Travel bookmark; migrating anyway"
+
+          # Capture rather than stream: under `set -e` a failing $() aborts the script before the
+          # echo and swallows wrangler's own diagnostics, leaving a bare "exit code 1" in the log.
+          set +e
+          OUT=$(npx wrangler d1 migrations apply DB --remote --env staging 2>&1)
+          RC=$?
+          set -e
+          echo "$OUT"
+          # An `if`, NOT `[ ... ] && { ... }`: the latter returns non-zero when the test is false, so
+          # as the last command in a step `set -e` would kill a step that had just SUCCEEDED.
+          if [ "$RC" -ne 0 ]; then
+            echo "::error::wrangler d1 migrations apply exited $RC — output above; NOTHING was deployed"
+            exit "$RC"
+          fi
+          echo "Migrations applied."
+
+      - name: Deploy API
+        working-directory: apps/api
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          echo "Deploying myapp-api-staging (${{ github.sha }})"
+          npx wrangler deploy --env staging
+
+      - name: Deploy web
+        id: deploy_web
+        working-directory: apps/web
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          # Optional repo variable. Set it when the staging front door answers on a custom hostname
+          # instead of `*.workers.dev` — otherwise the URL is scraped from wrangler's own output.
+          STAGING_URL_OVERRIDE: ${{ vars.STAGING_URL }}
+        run: |
+          set -euo pipefail
+          echo "Deploying myapp-staging (${{ github.sha }})"
+          # Captured, not streamed, for two reasons: the `set -e` swallowing described above, and
+          # because the smoke step needs the hostname wrangler prints.
+          set +e
+          OUT=$(npx wrangler deploy --env staging 2>&1)
+          RC=$?
+          set -e
+          echo "$OUT"
+          if [ "$RC" -ne 0 ]; then
+            echo "::error::wrangler deploy exited $RC — output above"
+            exit "$RC"
+          fi
+          URL="${STAGING_URL_OVERRIDE:-}"
+          if [ -z "$URL" ]; then
+            URL=$(echo "$OUT" | grep -oE 'https://[a-z0-9.-]+\.workers\.dev' | head -n1 || true)
+          fi
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+
+      # Only the front door is smoked, and that is not an omission: `myapp-api-staging` owns no
+      # hostname by design, so a 200 from web is also the only externally observable proof that
+      # web's service binding resolved to the API Worker deployed two steps ago.
+      #
+      # Poll rather than probe once: a freshly deployed Worker version can serve a transient
+      # 404/redirect for a few seconds while it propagates, and `curl --retry` does NOT retry a 404.
+      #
+      # An unresolvable URL FAILS this step rather than skipping it. By the time execution is here
+      # the guard has already passed, so this repo IS provisioned and something is live on a
+      # hostname — skipping would mean choosing not to verify a deploy we could verify, with no
+      # self-terminating condition: nobody reads a `::notice::` on a green run, so staging would
+      # deploy unverified forever. Setting the STAGING_URL repo variable fixes it once.
+      - name: Smoke
+        env:
+          STAGING_URL: ${{ steps.deploy_web.outputs.url }}
+        run: |
+          set -euo pipefail
+          if [ -z "${STAGING_URL:-}" ]; then
+            echo "::error::The deploy succeeded but no hostname could be determined, so it went unverified. myapp-staging has \`workers_dev\` disabled (or wrangler's output format changed) and no STAGING_URL repo variable is set — set it to the staging front-door URL (\`gh variable set STAGING_URL --body https://staging.example.com\`)."
+            exit 1
+          fi
+          echo "GET ${STAGING_URL}/ (polling until 200)"
+          status=000
+          for attempt in $(seq 1 15); do
+            status=$(curl -sS -o /dev/null -w '%{http_code}' "${STAGING_URL}/" || echo 000)
+            echo "  attempt ${attempt} -> ${status}"
+            if [ "${status}" = "200" ]; then
+              echo "Smoke OK: ${STAGING_URL}/ served 200 — front door up and its API binding resolved."
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::${STAGING_URL}/ did not serve 200 within ~75s (last: ${status})"
+          exit 1

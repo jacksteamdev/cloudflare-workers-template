@@ -1,0 +1,49 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "myapp-api",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-08-25",
+  "compatibility_flags": ["nodejs_compat"],
+
+  // LOAD-BEARING, not tidiness. This Worker holds the database and has no auth of its
+  // own — the service binding from apps/web is the only door. A workers.dev subdomain
+  // or a preview URL would be a second, unauthenticated door straight to D1.
+  "workers_dev": false,
+  "preview_urls": false,
+
+  "observability": { "enabled": true },
+
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "myapp",
+      // PLACEHOLDER. `bun run setup` replaces this with the real id. Until then the
+      // deploy workflows grep for this exact string and skip with a ::notice::, so a
+      // freshly-cloned template still has green CI.
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations",
+    },
+  ],
+
+  "r2_buckets": [{ "binding": "MEDIA", "bucket_name": "myapp-media" }],
+
+  // TRAP: `vars` and binding blocks are NOT inherited by named environments — every one
+  // must be redeclared below or staging silently deploys with no database at all.
+  // (`observability` and top-level `compatibility_*` ARE inherited. Do not repeat those.)
+  "env": {
+    "staging": {
+      "name": "myapp-api-staging",
+      "workers_dev": false,
+      "preview_urls": false,
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "myapp-staging",
+          "database_id": "00000000-0000-0000-0000-000000000000",
+          "migrations_dir": "migrations",
+        },
+      ],
+      "r2_buckets": [{ "binding": "MEDIA", "bucket_name": "myapp-media-staging" }],
+    },
+  },
+}

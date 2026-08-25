@@ -1,0 +1,31 @@
+{
+  "name": "@myapp/api",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "main": "src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "dev": "wrangler dev --port 8787",
+    "build": "wrangler deploy --dry-run --outdir .wrangler/build",
+    "typecheck": "wrangler types && tsgo --noEmit",
+    "test": "bun test",
+    "db:generate": "drizzle-kit generate",
+    "db:migrate:local": "wrangler d1 migrations apply DB --local",
+    "db:migrate:remote": "wrangler d1 migrations apply DB --remote"
+  },
+  "dependencies": {
+    "@hono/arktype-validator": "2.0.1",
+    "@myapp/shared": "workspace:*",
+    "arktype": "2.2.3",
+    "drizzle-orm": "0.45.2",
+    "hono": "4.13.4"
+  },
+  "devDependencies": {
+    "@types/node": "26.3.0",
+    "drizzle-kit": "0.31.10",
+    "wrangler": "4.125.0"
+  }
+}

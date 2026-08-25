@@ -8,6 +8,27 @@
     "**/.svelte-kit",
     "**/build",
     "**/dist",
+    ".claude/skills",
     ".claude/worktrees"
+  ],
+  "overrides": [
+    {
+      "files": ["**/*.d.ts"],
+      "rules": {
+        // Ambient declaration files legitimately need both: a path reference is the only
+        // way to pull in a sibling .d.ts (compilerOptions.types takes package names, not
+        // file paths), and a bare `export {}` is what makes the file a module so its
+        // `declare global` block applies.
+        "typescript/triple-slash-reference": "off",
+        "unicorn/require-module-specifiers": "off"
+      }
+    },
+    {
+      "files": ["**/*.svelte"],
+      "rules": {
+        // `import './layout.css'` is how Svelte/Vite pull in stylesheets.
+        "import/no-unassigned-import": "off"
+      }
+    }
   ]
 }

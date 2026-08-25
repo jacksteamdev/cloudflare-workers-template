@@ -1,0 +1,71 @@
+# Detective control, not a preventive one. On GitHub Free a private repo cannot have branch
+# protection or rulesets — both endpoints answer 403 — so nothing server-side stops a direct push to
+# `main`. Agent workflows carry `contents: write` through their installation token whatever their
+# `permissions:` block says, and the only judgement in front of their pushes is their own. This
+# workflow is the backstop behind that judgement: NO BOT HAS A SANCTIONED PATH THAT PUSHES `main`
+# DIRECTLY — changesets Version PRs are merged by a human, the release flow pushes tags — so a
+# bot-actor push event on `main` is by definition an incident, and it gets a loud issue while the
+# revert is still one command.
+#
+# Known limit, stated rather than papered over: a push only triggers workflows when its token does.
+# App installation tokens and user credentials do (that is how an agent's pushes run CI); the
+# default GITHUB_TOKEN does not — but no workflow in this repo pushes `main` with a write-capable
+# GITHUB_TOKEN, so the paths being guarded are exactly the ones that fire this.
+name: Guard main pushes
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  alert:
+    # Humans merge PRs and occasionally push directly; both are normal. Bots are not.
+    if: endsWith(github.actor, '[bot]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # BEST-EFFORT BY CONSTRUCTION: the alert must not be lost to a flaky API call, so every
+      # command is individually guarded and the fallback is creating a possibly-duplicate issue
+      # rather than staying silent. A duplicate costs one click; a swallowed alert costs the
+      # incident.
+      - name: Open or update the alert issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          ACTOR: ${{ github.actor }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.after }}
+          FORCED: ${{ github.event.forced }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          TITLE="🚨 Bot pushed directly to main"
+
+          BODY="🚨 \`${ACTOR}\` pushed directly to \`main\`."$'\n\n'
+          BODY+="- Range: [\`${BEFORE:0:8}...${AFTER:0:8}\`](https://github.com/${REPO}/compare/${BEFORE}...${AFTER})"$'\n'
+          BODY+="- Forced: ${FORCED}"$'\n'
+          BODY+="- Trigger run: ${RUN_URL}"$'\n\n'
+          BODY+="No bot has a sanctioned path that pushes \`main\` directly (Version PRs are human-merged, releases push tags), so treat this as an incident: inspect the compare link, and if the commits are unexpected, revert with"$'\n\n'
+          BODY+='```sh'$'\n'"git revert ${BEFORE:0:8}..${AFTER:0:8}"$'\n''```'$'\n\n'
+          BODY+="See the guard's header comment in \`.github/workflows/guard-main-pushes.yml\` for why this exists."
+
+          # ONE issue, reused. Match on the exact title rather than a body-marker search: `gh issue
+          # list --search` rides the search index, which lags by seconds to minutes — a fresh alert
+          # could be missed and duplicated. `--json title` reads the issues list endpoint, which
+          # reads the primary.
+          EXISTING=$(gh issue list --repo "$REPO" --state open --json number,title \
+            --jq "map(select(.title == \"${TITLE}\")) | first | .number // empty" || true)
+
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --repo "$REPO" --body "$BODY" \
+              && echo "Appended to existing alert issue #${EXISTING}." \
+              || echo "::error::bot push to main detected but could not comment on issue #${EXISTING} — ${RUN_URL}"
+          else
+            gh issue create --repo "$REPO" --title "$TITLE" --body "$BODY" \
+              && echo "Opened alert issue." \
+              || echo "::error::bot push to main detected but could not open an issue — ${RUN_URL}"
+          fi

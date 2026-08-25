@@ -1,0 +1,240 @@
+name: Claude Code
+
+# The `@claude` mention bot. A collaborator writes `@claude ...` in an issue, a PR comment, or a
+# review, and this job hands that comment to the agent as its instructions.
+#
+# Its sibling `claude-code-review.yml` is the *unprompted* reviewer that fires on every PR push.
+# The two share the three-layer permission model documented at the bottom of this file; that
+# comment block is the canonical copy and the review workflow points back here.
+
+on:
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+  issues:
+    types: [opened, assigned]
+  pull_request_review:
+    types: [submitted]
+
+jobs:
+  claude:
+    # `@claude` in the body is the invocation; `author_association` is the AUTHORISATION — only the
+    # repo OWNER, an org MEMBER, or a COLLABORATOR can trigger a run. Belt-and-braces over
+    # `claude-code-action`'s own actor check, which is the stronger of the two: it resolves the
+    # actor's actual permission level via the collaborators API and requires write, where
+    # `author_association` alone would admit a read-only COLLABORATOR. Keep both — the action's
+    # check could change across a version bump, and this job hands an agent a runner with a write
+    # path to the repo.
+    #
+    # Each event checks ITS OWN actor, because the fields differ per event type. On
+    # `issue_comment`, `github.event.issue.author_association` is whoever opened the thread, NOT
+    # who commented — the commenter is `github.event.comment.author_association`. Getting that
+    # wrong would let any drive-by comment on a maintainer's own PR trigger a run.
+    if: |
+      (github.event_name == 'issue_comment' &&
+        contains(github.event.comment.body, '@claude') &&
+        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)) ||
+      (github.event_name == 'pull_request_review_comment' &&
+        contains(github.event.comment.body, '@claude') &&
+        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)) ||
+      (github.event_name == 'pull_request_review' &&
+        contains(github.event.review.body, '@claude') &&
+        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.review.author_association)) ||
+      (github.event_name == 'issues' &&
+        (contains(github.event.issue.body, '@claude') || contains(github.event.issue.title, '@claude')) &&
+        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association))
+    runs-on: ubuntu-latest
+
+    # An agent job with no ceiling can sit on a runner indefinitely: the action documents a
+    # `query()`-iterator bug where the iterator stays open after the result message and the loop
+    # waits on the job timeout to be killed. yosoy saw two runs hang ~140 minutes apiece that way
+    # before capping theirs. 30 rather than the review's 20 because this job is interactive and may
+    # legitimately be asked to do real work.
+    timeout-minutes: 30
+
+    # This block governs only `secrets.GITHUB_TOKEN` — and that token is not what writes. The
+    # action exchanges the job's OIDC identity (`id-token: write`) for a Claude GitHub App
+    # installation token carrying the app's own grants, `contents: write` included, regardless of
+    # anything listed here. `contents: read` below is least privilege for the default token, not a
+    # push barrier — yosoy's PR #226 established empirically that it never was one: `contents:
+    # read` was in force and `@claude` landed a commit on the PR branch anyway.
+    #
+    # A useful side effect of pushing with the app token: CI, the preview deploy, and the auto
+    # review all trigger on Claude's commits, which pushes made with `GITHUB_TOKEN` would not do —
+    # those would land unverified.
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      id-token: write # the actual write path: OIDC → Claude App installation token
+      actions: read # Required for Claude to read CI results on PRs
+
+    steps:
+      # Graceful guard, same contract as every deploy tier in this template: a freshly-cloned
+      # template has no secrets, and an unprovisioned repo must go GREEN with a notice rather than
+      # red with a credential error. Secrets cannot be referenced from a job-level `if:`, so the
+      # check has to be a step that gates the ones after it.
+      - name: Check whether Claude is provisioned
+        id: guard
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          set -uo pipefail
+          if [ -z "${CLAUDE_CODE_OAUTH_TOKEN}" ]; then
+            echo "::notice::CLAUDE_CODE_OAUTH_TOKEN is not set — skipping the @claude bot. Add the secret (see README.md) to enable it."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.guard.outputs.ok == 'true'
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+          # NOTE: deliberately NO `persist-credentials: false` here, unlike claude-code-review.yml.
+          #
+          # It reads like obvious hygiene — `Read` is allow-listed below, so a persisted
+          # `secrets.GITHUB_TOKEN` in `.git/config` would be readable with no classifier in the
+          # loop — and yosoy runs it in both of its Claude workflows (PR #276, 2026-07-30). But
+          # hd-chat-app copied that and reverted it hours later (PR #172 → #173, 2026-08-17) with a
+          # concrete failure in TAG MODE, which is the mode this file runs:
+          #
+          #   fatal: could not read Username for 'https://github.com': No such device or address
+          #   Action failed: Command failed: git fetch origin --depth=20 <branch>
+          #
+          # Tag mode re-fetches the PR branch itself ("PR #171: 7 commits, using fetch depth 20")
+          # and uses the checkout's persisted credentials to do it; it does not fall back to the
+          # app token for that fetch. yosoy gets away with it because the Claude GitHub App is
+          # installed there, so the action always has credentials of its own — an assumption a
+          # freshly-cloned template cannot make. Failing closed on a repo that has not installed
+          # the app is exactly the red-on-clone this template is built to avoid.
+          #
+          # The exposure this would have closed is covered twice over: `Read(.git/**)` /
+          # `Read(**/.git/**)` in the deny list below take the no-classifier read path off the
+          # table, and a `cat .git/config` still has to clear the auto-mode classifier.
+          #
+          # If you install the Claude GitHub App on this repo and want the extra belt, add
+          # `persist-credentials: false` and watch one tag-mode run: if the fetch above succeeds,
+          # keep it.
+
+      - name: Run Claude Code
+        id: claude
+        if: steps.guard.outputs.ok == 'true'
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # Prints the merged tool list into the run log, which is the only way to see what the
+          # fast path actually ended up being (tag mode prepends grants of its own — see layer 2).
+          show_full_output: true
+
+          # This is an optional setting that allows Claude to read CI results on PRs
+          additional_permissions: |
+            actions: read
+
+          # No `prompt:` — Claude follows the instructions in the comment that tagged it. That
+          # absence is also what selects TAG mode, which matters for layer 2 below.
+
+          # WHAT THIS JOB MAY DO: read, reason, comment — and land commits when a collaborator asks
+          # for them. Invoked on a PR, it pushes to that PR's head branch; invoked on an issue, it
+          # pushes a `claude/*` branch and posts a prefilled create-PR link, so a human click is
+          # what opens the PR. Pushes go through the action's own `git-push.sh` wrapper —
+          # two-argument, flag-free, origin-only — and the wrapper's shape is the control that
+          # actually bounds them: in tag mode the action allow-lists its own git verbs (layer 2
+          # below), so commit and push are NOT classifier-judged.
+          #
+          # WHAT IT MUST NOT DO: merge (`gh pr merge` is denied — review-then-human-merge is the
+          # gate in front of `main`), submit formal reviews (`gh pr review` denied — no
+          # self-approval), or push `main`. That last one has no hard fence in this file at all:
+          # the wrapper accepts any valid ref and rides the action's own allow list, so what
+          # prevents it is the model following its instructions. Turn on branch protection for
+          # `main` (see README.md) and the fence becomes real and server-side; without it,
+          # detection and a fast revert are the honest ceiling.
+          #
+          # THREE layers, in the order the permission system consults them.
+          #
+          # 1. `--permission-mode auto` — a separate classifier model judges every non-read action
+          #    before it runs. This is what makes a *narrow* allow list safe, and its absence is
+          #    what bit hd-chat-app: under the DEFAULT mode anything unmatched is simply denied, so
+          #    a reviewer that reached for a tool it had no rule for starved — 3 permission
+          #    denials, `num_turns: 0`, job green, $1.78 spent, nothing posted. A piped read like
+          #    `gh pr diff 12 | head` fails prefix extraction the same way ("parts require
+          #    approval", job green, silence). Under auto, unmatched commands route to the
+          #    classifier and get judged on their merits instead of silently failing. The mode MUST
+          #    be passed here: Claude Code ignores `defaultMode: "auto"` from a repo's own settings
+          #    files by design, so a repository cannot grant itself auto mode.
+          #
+          # 2. `--allowedTools` — narrow, prefix-scoped, and only a fast path past the classifier.
+          #    Deliberately NOT `Bash(bun:*)`/`Bash(git:*)`/`Bash(gh:*)`: coarse command-level
+          #    grants are arbitrary code execution (`bun run ./anything.ts`) on a runner holding a
+          #    write path to the repo. Auto mode drops rules like that on entry anyway — blanket
+          #    globs, wildcarded interpreters and package-manager run commands are stripped, narrow
+          #    ones carry over — so writing them coarse would buy nothing and hide the intent.
+          #
+          #    The list below is READ-ONLY — but know that it is a floor, not the effective list.
+          #    This job has no `prompt:`, so the action runs its TAG mode, and tag mode prepends an
+          #    allow list of its own: `Bash(git add:*)`, `Bash(git commit:*)`, `Bash(git rm:*)`,
+          #    its `git-push.sh` wrapper, and its comment-update MCP tool (swapped for API file-ops
+          #    tools only under `use_commit_signing`, which we don't set). Repeated `--allowedTools`
+          #    flags ACCUMULATE rather than override (deliberate, per the action's option parsing)
+          #    — so commit, push-via-wrapper, and the sticky comment are fast-pathed past the
+          #    classifier on every run. Verifiable in any run log: `show_full_output: true` prints
+          #    the merged list. What bounds those writes is the deny list below plus the wrapper's
+          #    shape, not per-write judgement. Keeping THIS list read-only still matters — it is
+          #    the only part of the fast path this repo controls, and every write added here widens
+          #    the un-judged surface further. Everything else (`gh pr create`, `gh api`, running
+          #    the suite) still clears the classifier on its merits.
+          #
+          #    Read the list as a set, too — the risk is in the COMBINATION, not the entries.
+          #    Nothing that executes code belongs on it, however narrow it looks. `Bash(bun test:*)`
+          #    reads as harmless, but `bun test` runs whatever is in a test file, so pairing it with
+          #    a write tool is arbitrary execution in two allow-listed calls, classifier never
+          #    consulted — the same capability as `Bash(bun:*)`, just assembled from two innocuous
+          #    halves. So no interpreter, test runner, or package manager is here at all; `@claude`
+          #    can still run the suite, it just has to clear the classifier once to do it.
+          #
+          #    No `Edit`/`Write`/`MultiEdit` either, and none are needed: auto mode approves
+          #    ordinary working-tree edits as a matter of course (this template's main-checkout edit
+          #    hook exempts `GITHUB_ACTIONS=true` — a runner clone is nobody's shared checkout), so
+          #    listing them would buy nothing except a hole in the read-only invariant.
+          #
+          # 3. `--disallowedTools` — deny rules, which beat everything above and apply in every
+          #    mode. Scoped here rather than in `.claude/settings.json` on purpose: that file is
+          #    shared with local interactive sessions, where denying `bun`/`git push` would break
+          #    ordinary development.
+          #
+          #    Every rule here is whole-SUBCOMMAND, never flag-scoped, and that is load-bearing.
+          #    Prefix matching cannot express "this command with that flag": `git push --force`
+          #    only matches when the flag sits immediately after `push`, so the idiomatic
+          #    `git push origin main --force` walks straight past it — as would `gh api <endpoint>
+          #    -X DELETE`, since `gh api` takes the endpoint first. yosoy spent three review rounds
+          #    adding flag spellings before that sank in. If a restriction needs a flag to express
+          #    it, a deny rule is the wrong tool: leave the command off the allow list and let the
+          #    classifier judge it, which is why `gh pr review` is denied outright here rather than
+          #    scoped to `--comment` (auto mode already blocks self-approval by default).
+          #
+          #    `Bash(git push:*)` stays denied even though pushing is sanctioned: it forces every
+          #    push through the action's wrapper, which cannot be handed `--force` or
+          #    `--receive-pack` and only speaks to `origin`. `Bash(git remote:*)` closes the obvious
+          #    counter — the wrapper's origin-only check means nothing if origin can be re-pointed
+          #    first. `Read(.git/**)` closes the no-classifier read path to anything a tool ever
+          #    persists into git config, which is also the compensating control for the checkout
+          #    note above. `.env` and `.dev.vars` are read-denied in every spelling because those
+          #    are where this template keeps Vite env and Worker secrets locally.
+          #
+          #    Still not covered: `Read(**/.env)` stops the Read tool but not a `cat .env`. The
+          #    boundary is layered, and honest about what each layer does: deny rules take the
+          #    cheap spellings off the table, the wrapper bounds push shape, the classifier judges
+          #    everything unlisted, and branch protection on `main` catches what slips through.
+          #
+          # No `--model`: the action's default is `claude-sonnet-5`, which already clears auto
+          # mode's floor (Sonnet 4.6+ / Opus 4.6+ / Fable 5). Worth re-checking if the mode ever
+          # reports as unavailable — a default that drifted below that floor would be the first
+          # thing to suspect.
+          claude_args: |
+            --permission-mode auto
+            --allowedTools "Bash(gh pr diff:*),Bash(gh pr view:*),Bash(gh issue view:*),Bash(git diff:*),Bash(git log:*),Bash(git status:*),Read,Grep,Glob,TodoWrite"
+            --disallowedTools "Bash(curl:*),Bash(wget:*),Bash(sudo:*),Bash(git push:*),Bash(git remote:*),Bash(gh pr merge:*),Bash(gh pr review:*),Bash(gh secret:*),Bash(gh repo delete:*),Bash(gh workflow:*),Read(.env),Read(.env.*),Read(**/.env),Read(**/.env.*),Read(.dev.vars),Read(.dev.vars.*),Read(**/.dev.vars),Read(**/.dev.vars.*),Read(.git/**),Read(**/.git/**)"
+          # See https://github.com/anthropics/claude-code-action/blob/main/docs/usage.md
+          # or https://code.claude.com/docs/en/cli-reference for available options

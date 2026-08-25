@@ -1,0 +1,214 @@
+# Changesets release orchestration. On push to `main`: open or update the Version PR; when that PR
+# merges and a release is tagged, dispatch the production deploys.
+#
+# EVERY WORKSPACE PACKAGE IS PRIVATE AND TAG-ONLY. Nothing here is published to npm — the publish
+# script is `changeset git-tag`, which only creates git tags. THE TAG IS THE RELEASE ARTIFACT: it is
+# the version trail, it is what `create-github-releases` turns into a GitHub Release, and its
+# `published-packages` report is what drives the deploy dispatch at the bottom of this file. That is
+# also why `.changeset/config.json` sets `privatePackages: { version: true, tag: true }` — without
+# `tag`, private packages never reach that report and nothing would ever promote.
+#
+# Production is a deliberate, changesets-driven promotion — NEVER an implicit merge. Merging to main
+# deploys staging (deploy-staging.yml); only a tagged release deploys production, and it does so by
+# dispatching deploy-api.yml / deploy-web.yml from here.
+#
+# The Version PR and its commits are authored via a GitHub App token, NOT the default GITHUB_TOKEN,
+# and that is the only reason the PR's checks run without a human clicking "approve": GitHub refuses
+# to trigger workflows from events created by the default GITHUB_TOKEN (a recursion guard), so a
+# Version PR opened by github-actions[bot] parks its checks as `action_required` forever. A GitHub
+# App is a real identity, so the guard does not apply.
+#
+# Provisioning is two repo secrets: RELEASE_APP_CLIENT_ID and RELEASE_APP_PRIVATE_KEY, for a GitHub
+# App installed on this repo with contents:write + pull-requests:write + actions:write — the last so
+# the dispatch below actually triggers the deploy workflows. Set the PEM by file redirect
+# (`gh secret set RELEASE_APP_PRIVATE_KEY --repo … < key.pem`); a pasted key loses its newlines and
+# 401s. If the secrets are absent, everything falls back to GITHUB_TOKEN and the release still cuts
+# — the Version PR's checks just park until someone approves them.
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+# Never cancel: a half-run release can leave tags pushed with no GitHub Release, or a Version PR
+# updated with no tags. Queue instead.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # `if:` on an env var, not on `secrets.*` directly — the secrets context is not available in a
+      # step `if:`, so reading it into `env:` is the only way to test one.
+      #
+      # `continue-on-error` is the whole point of this step's design. The App token is an
+      # ENHANCEMENT — it makes the Version PR's checks run without manual approval. It is not a
+      # requirement for cutting a release, and every consumer below falls back with
+      # `|| secrets.GITHUB_TOKEN`. Guarding on absence alone is not enough: a STALE or malformed
+      # private key fails the mint itself (401 "A JSON web token could not be decoded",
+      # ERR_OSSL_UNSUPPORTED) and takes the entire job with it — no Version PR, no tags, no deploy
+      # dispatch. A degraded release beats no release.
+      - name: Mint GitHub App token
+        id: app-token
+        if: ${{ env.RELEASE_APP_CLIENT_ID != '' }}
+        continue-on-error: true
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+        env:
+          RELEASE_APP_CLIENT_ID: ${{ secrets.RELEASE_APP_CLIENT_ID }}
+
+      - uses: actions/checkout@v6
+        with:
+          # Changesets walks history to work out what changed since the last release, and the tag
+          # verification below compares against every tag on origin. A shallow clone breaks both.
+          fetch-depth: 0
+          # The Version PR's COMMITS have to be pushed as the App too, not merely opened by it — a
+          # commit pushed with GITHUB_TOKEN re-arms the same recursion guard described above.
+          token: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+
+      - run: bun install --frozen-lockfile
+
+      # `publish-script` is the CLI itself. The action tells it where to write its machine-readable
+      # release report by putting CHANGESETS_OUTPUT in the script's environment; `changeset git-tag`
+      # creates the tags and writes one NDJSON record per new tag, and the action reads that file to
+      # learn what was released. Nothing here parses log output.
+      #
+      # That is the reason for v2 specifically. v1 built its released-package list by REGEX-SCRAPING
+      # the publish script's stdout, which quietly makes log output an API: a wrapper that echoed the
+      # CLI's own lines back made the action read every release twice and create each GitHub Release
+      # a second time. v1 also pushed each tag as its own unretried `git push`, and a concurrent fan
+      # out of ref writes drew HTTP 500s from GitHub. v2 reads NDJSON and pushes tags through the
+      # GitHub API, deleting that whole class of failure.
+      #
+      # v2 renamed its inputs and REJECTS the v1 names rather than ignoring them, so this block
+      # cannot be half-migrated, and it refuses to run against @changesets/cli v2 — the CLI 3 pin in
+      # the root package.json is part of the same decision, not an incidental dependency bump.
+      - name: Create Version PR or tag release
+        id: changesets
+        uses: changesets/action@v2.1.0
+        with:
+          version-script: bunx changeset version
+          publish-script: bunx changeset git-tag
+          pr-title: "chore: release"
+          commit-message: "chore: release"
+          create-github-releases: true
+          # Must be the input, not an env var: v2 throws if a GITHUB_TOKEN in the environment
+          # disagrees with it.
+          github-token: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+
+      # The one thing v2 does WORSE than v1, so we check it ourselves. v2 pushes tags through the
+      # GitHub API (which is what avoids v1's concurrent `git push` storm) but it deliberately
+      # swallows a failed `createRef` into a warning annotation and leaves the step GREEN, on the
+      # assumption that a custom publish script may have pushed the tags already. Ours does not.
+      # Without this check a tag that never landed would still promote production, leaving no
+      # version trail behind the running build: nothing red, wrong result.
+      #
+      # WARN ON UNCERTAINTY, FAIL ONLY ON PROOF. `git ls-remote` is a network call against a remote
+      # that may be rate-limiting, flaking, or refusing this token; a failed QUESTION is not evidence
+      # of a missing tag, and reddening a perfectly good release over a transient network error
+      # teaches people to ignore this step. Only an answer we actually received can fail the job.
+      #
+      # This fails the job but does NOT hold back the dispatch below, which runs on `always()`. That
+      # is the deliberate order of preference: a missing tag is a version-trail problem to fix by
+      # hand, while skipping the promotion would put production behind main — the worse of the two.
+      - name: Verify release tags reached origin
+        if: always() && steps.changesets.outputs.published == 'true'
+        env:
+          # Bracket syntax, not dot: a hyphen in an output name parses as subtraction.
+          PUBLISHED: ${{ steps.changesets.outputs['published-packages'] }}
+        run: |
+          set -euo pipefail
+          expected=$(echo "$PUBLISHED" | jq -r '.[] | "\(.name)@\(.version)"' | sort -u)
+          if [ -z "$expected" ]; then
+            echo "::warning::changesets reported published == true but published-packages is empty — nothing to verify, and nothing will be promoted either."
+            exit 0
+          fi
+
+          if ! raw=$(git ls-remote --tags origin 2>&1); then
+            echo "::warning::could not read tags from origin, so this release's tags are UNVERIFIED. This is not evidence that anything is missing — check by hand before assuming a bad release. git said:"
+            echo "$raw"
+            exit 0
+          fi
+
+          # Strip the ref prefix and the `^{}` peeled-tag suffix, so annotated and lightweight tags
+          # compare identically.
+          remote=$(echo "$raw" | sed 's|.*refs/tags/||; s|\^{}$||' | sort -u)
+          missing=$(comm -23 <(echo "$expected") <(echo "$remote") || true)
+          if [ -n "$missing" ]; then
+            echo "::error::Release tags missing from origin: $(echo "$missing" | tr '\n' ' ')— changesets/action@v2 downgrades a failed createRef to a warning and stays green, so this would otherwise have shipped silently: no tag, no GitHub Release, no way to tell what is running."
+            exit 1
+          fi
+          echo "All release tags are on origin: $(echo "$expected" | tr '\n' ' ')"
+
+      # On a tagged release, promote production — once per WORKER ARTIFACT, not once per published
+      # package. There are exactly two Workers and they promote independently:
+      #   myapp      (apps/web)  — the front door, released by @myapp/web
+      #   myapp-api  (apps/api)  — released by @myapp/api
+      # `@myapp/shared` is in BOTH conditions because it is compiled into both bundles: a shared
+      # release that promoted only one of them would leave the other running last week's copy of the
+      # same code, with nothing red to say so.
+      #
+      # Collapsing to one dispatch per artifact matters because `published-packages` lists every
+      # bumped package, and `updateInternalDependencies: "patch"` means a shared bump drags both apps
+      # along — per-package dispatch would fire two identical deploys for one release.
+      #
+      # A DELIBERATE ALLOWLIST, NOT "any published package": a future `@myapp/`-scoped library that
+      # ships inside a Worker rather than being one must not deploy anything on its own. The cost is
+      # that a NEW deployable package is silent until it is added here — which is exactly why the
+      # `::warning::` below exists: an unrecognised name is announced, never ignored.
+      #
+      # `always()` is load-bearing, not defensive boilerplate. v2 seeds these outputs before it does
+      # any publish work and flips `published` to true once the tags are recorded, so a publish
+      # script that exits non-zero afterwards still reports what it released. Gating on step success
+      # instead would strand production on a stale build behind a transient failure in the tail.
+      - name: Dispatch production deploys
+        if: always() && steps.changesets.outputs.published == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+          PUBLISHED: ${{ steps.changesets.outputs['published-packages'] }}
+        run: |
+          set -euo pipefail
+          echo "$PUBLISHED" | jq -r '.[] | "Released \(.name)@\(.version)"'
+
+          # Announce anything this dispatch table does not know about. Silence here is how a new
+          # Worker package ends up stranded on staging for three releases before anyone notices.
+          echo "$PUBLISHED" \
+            | jq -r '.[] | select(.name != "@myapp/web" and .name != "@myapp/api" and .name != "@myapp/shared") | .name' \
+            | while read -r unknown; do
+                [ -z "$unknown" ] && continue
+                echo "::warning::Released package ${unknown} is not in this workflow's dispatch table, so nothing was deployed for it. If it ships inside a Worker, add it to the matching condition below; if it deploys nothing, add it to the known-names list so this stops warning."
+              done
+
+          dispatched=0
+          # API FIRST — same ordering rule as deploy-staging.yml: web's `API` service binding points
+          # at this Worker. `gh workflow run` only enqueues, so this is a best-effort ordering rather
+          # than a guarantee; the two deploys are independent workflows and can overlap. It costs
+          # nothing and it is the right order when they do not.
+          if echo "$PUBLISHED" | jq -e 'any(.[]; .name == "@myapp/api" or .name == "@myapp/shared")' >/dev/null; then
+            echo "Promoting myapp-api: dispatching deploy-api.yml on main."
+            gh workflow run deploy-api.yml --ref main
+            dispatched=1
+          fi
+          if echo "$PUBLISHED" | jq -e 'any(.[]; .name == "@myapp/web" or .name == "@myapp/shared")' >/dev/null; then
+            echo "Promoting myapp: dispatching deploy-web.yml on main."
+            gh workflow run deploy-web.yml --ref main
+            dispatched=1
+          fi
+          if [ "$dispatched" -eq 0 ]; then
+            echo "::notice::Release touched no Worker package (@myapp/api / @myapp/web / @myapp/shared) — nothing promoted."
+          fi

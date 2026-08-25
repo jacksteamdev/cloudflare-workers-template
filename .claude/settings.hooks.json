@@ -1,0 +1,67 @@
+{
+  "_README": "THIS IS NOT A LIVE SETTINGS FILE. It is the complete intended content of .claude/settings.json, parked here because activating it mid-build would brick the build: the PreToolUse hook below denies every Write/Edit inside the main checkout, and the agents authoring this template are all working IN the main checkout — writing this into settings.json would lock them (and itself) out. The lead merges this into .claude/settings.json as the final step and DROPS this _README key. Keep _NOTES: JSON has no comments, and it is the only place the rationale behind these hooks can live.",
+  "_NOTES": {
+    "PostToolUse › typecheck": "Uses svelte-check-rs, NOT the official svelte-check, for apps/web. Measured: svelte-check takes 30-51s on a real SvelteKit frontend, which is useless as a per-edit signal — by the time it answers the agent has moved on (see svelte#17798, where the author's own workaround is to defer it out of the agent loop entirely). svelte-check-rs is tsgo-backed, batch-first, no LSP, and built for exactly this. It is third-party and pinned exactly at 0.11.0; its peerDependency @typescript/native-preview >=7.0.0-dev.20260707.2 is already satisfied by the root manifest's exact pin. apps/web must carry svelte-check-rs 0.11.0 in devDependencies. asyncRewake is what makes a whole-package check affordable per edit at all: the agent keeps working and is woken when the check lands.",
+    "PostToolUse › svelte-autofixer": "A NUDGE, NOT A GATE — it always exits 0. A shell hook cannot call an MCP tool, so it cannot run svelte-autofixer itself; it can only tell the agent to. The reminder travels twice on purpose: on stderr (per spec) and as hookSpecificOutput.additionalContext on stdout, because on a zero exit Claude Code shows stderr only in transcript mode — additionalContext is the channel that actually reaches the model, and without it the hook would be a no-op that looks like it works.",
+    "PostToolUse › oxfmt": "--no-error-on-unmatched-pattern because .oxfmtrc.json ignores .changeset/ and CHANGELOG.md; without it, editing a file oxfmt was told to skip fails the hook.",
+    "typecheck path patterns": "Each branch matches both apps/web/* and */apps/web/*. Claude Code normally passes an absolute path, but the bare-prefix alternative costs nothing and stops a relative path from silently skipping the check."
+  },
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bun run \"${CLAUDE_PROJECT_DIR:-.}/.claude/scripts/deny-main-checkout-edits.ts\"",
+            "statusMessage": "Checking worktree..."
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "jq -r '.tool_input.file_path // .tool_response.filePath // empty' | { read -r f; [ -z \"$f\" ] && exit 0; case \"$f\" in *.ts|*.js|*.mjs|*.cjs|*.svelte|*.json|*.jsonc|*.css|*.md) out=$(cd \"${CLAUDE_PROJECT_DIR:-.}\" && bunx oxfmt --write --no-error-on-unmatched-pattern \"$f\" 2>&1) || { echo \"oxfmt failed on $f:\" >&2; echo \"$out\" >&2; exit 2; } ;; esac; }",
+            "statusMessage": "Formatting (oxfmt)..."
+          },
+          {
+            "type": "command",
+            "command": "jq -r '.tool_input.file_path // .tool_response.filePath // empty' | { read -r f; [ -z \"$f\" ] && exit 0; case \"$f\" in *.ts|*.js|*.mjs|*.cjs|*.svelte) out=$(cd \"${CLAUDE_PROJECT_DIR:-.}\" && bunx oxlint \"$f\" 2>&1) || { echo \"oxlint found unresolved issues in $f:\" >&2; echo \"$out\" >&2; exit 2; } ;; esac; }",
+            "statusMessage": "Linting (oxlint)..."
+          },
+          {
+            "type": "command",
+            "command": "jq -r '.tool_input.file_path // .tool_response.filePath // empty' | { read -r f; [ -z \"$f\" ] && exit 0; case \"$f\" in */package.json|package.json) out=$(cd \"${CLAUDE_PROJECT_DIR:-.}\" && bun run scripts/check-pinned-deps.ts \"$f\" 2>&1) || { echo \"$out\" >&2; exit 2; } ;; esac; }",
+            "statusMessage": "Checking pinned deps..."
+          },
+          {
+            "type": "command",
+            "command": "jq -r '.tool_input.file_path // .tool_response.filePath // empty' | { read -r f; [ -z \"$f\" ] && exit 0; case \"$f\" in *.ts|*.svelte) ;; *) exit 0 ;; esac; cd \"${CLAUDE_PROJECT_DIR:-.}\" || exit 0; case \"$f\" in apps/web/*|*/apps/web/*) out=$(cd apps/web && bunx svelte-check-rs 2>&1) || { echo \"svelte-check-rs failed after editing $f:\" >&2; echo \"$out\" >&2; exit 2; } ;; apps/api/*|*/apps/api/*) out=$(cd apps/api && bunx tsgo --noEmit 2>&1) || { echo \"tsgo failed after editing $f:\" >&2; echo \"$out\" >&2; exit 2; } ;; packages/shared/*|*/packages/shared/*) out=$(cd packages/shared && bunx tsgo --noEmit 2>&1) || { echo \"tsgo failed after editing $f:\" >&2; echo \"$out\" >&2; exit 2; } ;; esac; }",
+            "asyncRewake": true,
+            "statusMessage": "Typechecking..."
+          },
+          {
+            "type": "command",
+            "command": "jq -r '.tool_input.file_path // .tool_response.filePath // empty' | { read -r f; [ -z \"$f\" ] && exit 0; case \"$f\" in *.svelte|*.svelte.ts|*.svelte.js) msg=\"Svelte source edited: $f — run the svelte-autofixer MCP tool on it and keep applying its fixes until it reports clean. Advisory only; this hook never blocks.\"; echo \"$msg\" >&2; jq -nc --arg m \"$msg\" '{hookSpecificOutput:{hookEventName:\"PostToolUse\",additionalContext:$m}}' ;; esac; exit 0; }",
+            "statusMessage": "Svelte autofixer reminder..."
+          }
+        ]
+      },
+      {
+        "matcher": "EnterWorktree",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bun .claude/scripts/worktree-bootstrap.ts",
+            "statusMessage": "Bootstrapping worktree..."
+          }
+        ]
+      }
+    ]
+  }
+}
