@@ -1,12 +1,11 @@
 {
-  "_README": "THIS IS NOT A LIVE SETTINGS FILE. It is the complete intended content of .claude/settings.json, parked here because activating it mid-build would brick the build: the PreToolUse hook below denies every Write/Edit inside the main checkout, and the agents authoring this template are all working IN the main checkout — writing this into settings.json would lock them (and itself) out. The lead merges this into .claude/settings.json as the final step and DROPS this _README key. Keep _NOTES: JSON has no comments, and it is the only place the rationale behind these hooks can live.",
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
   "_NOTES": {
     "PostToolUse › typecheck": "Uses svelte-check-rs, NOT the official svelte-check, for apps/web. Measured: svelte-check takes 30-51s on a real SvelteKit frontend, which is useless as a per-edit signal — by the time it answers the agent has moved on (see svelte#17798, where the author's own workaround is to defer it out of the agent loop entirely). svelte-check-rs is tsgo-backed, batch-first, no LSP, and built for exactly this. It is third-party and pinned exactly at 0.11.0; its peerDependency @typescript/native-preview >=7.0.0-dev.20260707.2 is already satisfied by the root manifest's exact pin. apps/web must carry svelte-check-rs 0.11.0 in devDependencies. asyncRewake is what makes a whole-package check affordable per edit at all: the agent keeps working and is woken when the check lands.",
     "PostToolUse › svelte-autofixer": "A NUDGE, NOT A GATE — it always exits 0. A shell hook cannot call an MCP tool, so it cannot run svelte-autofixer itself; it can only tell the agent to. The reminder travels twice on purpose: on stderr (per spec) and as hookSpecificOutput.additionalContext on stdout, because on a zero exit Claude Code shows stderr only in transcript mode — additionalContext is the channel that actually reaches the model, and without it the hook would be a no-op that looks like it works.",
     "PostToolUse › oxfmt": "--no-error-on-unmatched-pattern because .oxfmtrc.json ignores .changeset/ and CHANGELOG.md; without it, editing a file oxfmt was told to skip fails the hook.",
     "typecheck path patterns": "Each branch matches both apps/web/* and */apps/web/*. Claude Code normally passes an absolute path, but the bare-prefix alternative costs nothing and stops a relative path from silently skipping the check."
   },
-  "$schema": "https://json.schemastore.org/claude-code-settings.json",
   "hooks": {
     "PreToolUse": [
       {
