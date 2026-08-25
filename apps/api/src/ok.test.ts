@@ -18,7 +18,10 @@ const app = new Hono()
 test("a valid value is returned with its status", async () => {
   const res = await app.request("/good");
   expect(res.status).toBe(200);
-  expect(await res.json()).toEqual({ id: 1, name: "x" });
+  // `app.request()` on a typed Hono chain narrows .json() through ok()'s union
+  // return type, so the body is read as unknown here. Real consumers get precise
+  // types via hc<AppType>, which is what apps/web exercises.
+  expect((await res.json()) as unknown).toEqual({ id: 1, name: "x" });
 
   const created = await app.request("/created");
   expect(created.status).toBe(201);
@@ -30,7 +33,7 @@ test("a value that fails its own schema becomes a 500, not a malformed 200", asy
   for (const path of ["/bad-shape", "/missing-field"]) {
     const res = await app.request(path);
     expect(res.status).toBe(500);
-    expect(await res.json()).toEqual({ error: "Internal Server Error" });
+    expect((await res.json()) as unknown).toEqual({ error: "Internal Server Error" });
   }
 });
 

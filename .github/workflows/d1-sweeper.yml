@@ -68,7 +68,6 @@ jobs:
       - name: Sweep orphaned preview databases
         id: sweep
         env:
-          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -79,7 +78,7 @@ jobs:
           # Inert, not broken, on a repo that has never been provisioned — same contract as every
           # deploy tier here. There are no preview databases without a Cloudflare account, so there
           # is nothing to sweep and nothing to complain about.
-          if [ -z "${CF_TOKEN:-}" ]; then
+          if [ -z "${CLOUDFLARE_API_TOKEN:-}" ]; then
             echo "::notice::CLOUDFLARE_API_TOKEN not set — no preview databases can exist yet, nothing to sweep."
             echo "orphans=0" >> "$GITHUB_OUTPUT"
             exit 0
