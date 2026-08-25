@@ -176,8 +176,9 @@ jobs:
           fi
 
       # R2 objects are namespaced by key prefix rather than by bucket: the preview shares the staging
-      # bucket and the api Worker writes everything under `pr-<n>/` (deploy-preview.yml passes that
-      # prefix as the MEDIA_PREFIX var). So cleanup is a prefix delete, not a bucket delete.
+      # bucket and every key the api writes goes through scopedKey() in apps/api/src/storage.ts,
+      # which prefixes it with the KEY_PREFIX var that deploy-preview.yml sets to `pr-<n>/`. So
+      # cleanup here is a prefix delete, not a bucket delete.
       #
       # Wrangler has no `r2 object list`, so this uses the Cloudflare REST API directly. The token
       # needs the "Workers R2 Storage: Edit" permission; without it the calls 4xx and the step logs

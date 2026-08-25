@@ -274,9 +274,10 @@ jobs:
           fi
 
       # R2 deliberately stays the STAGING bucket. A per-PR bucket would be a fourth resource to
-      # create, track and reap, and R2 has no per-PR isolation worth that cost. Instead the api's
-      # storage helper prefixes every key with MEDIA_PREFIX, so a PR's objects are namespaced under
-      # `pr-<n>/` and pr-close-cleanup.yml can delete the whole prefix in one call.
+      # create, track and reap, and R2 has no per-PR isolation worth that cost. Instead every key the
+      # api writes goes through scopedKey() in apps/api/src/storage.ts, which prefixes it with the
+      # KEY_PREFIX var — so a PR's objects are namespaced under `pr-<n>/` and pr-close-cleanup.yml
+      # deletes the whole prefix in one call. The var name must stay in step with that helper.
       #
       # `--var` is used rather than another preview-config.ts patch precisely because wrangler DOES
       # expose it on the CLI; the script exists only for the overrides wrangler cannot express.
@@ -291,7 +292,7 @@ jobs:
         run: |
           set -euo pipefail
           npx wrangler deploy --env staging --config "$API_CFG" \
-            --var "MEDIA_PREFIX:pr-${PR}/"
+            --var "KEY_PREFIX:pr-${PR}/"
           echo "Deployed ${APP}-api-pr-${PR} (media keys namespaced under pr-${PR}/)."
 
       # The web side is a VERSION upload, not a deploy: `myapp-staging` keeps serving whatever it was
@@ -464,10 +465,17 @@ jobs:
           set -uo pipefail
           MARKER="<!-- ${APP}-preview-gate -->"
 
-          # Best-effort, and it genuinely cannot work on a fork PR: GITHUB_TOKEN is downgraded to
+          # say <text> <create-if-missing>
+          #
+          # Best-effort, and on a fork PR it genuinely cannot work: GITHUB_TOKEN is downgraded to
           # read-only for fork-originated `pull_request` events, so the comment 403s for exactly the
-          # case the tier is most likely to be inert. That is why the same text also goes to the job
-          # summary, which always works.
+          # case the tier is most likely to be inert. That is why the same text always goes to the
+          # job summary too, which never fails.
+          #
+          # The second argument keeps a green PR to ONE bot comment. A skip creates the gate comment
+          # (that is the whole point — the skip must be visible); a pass only ever EDITS an existing
+          # one, so a PR that was inert on push 1 and green on push 2 sees its gate comment flip to
+          # ✅ instead of the two of them piling up.
           say() {
             echo "$1" >> "$GITHUB_STEP_SUMMARY"
             BODY="${MARKER}
@@ -477,7 +485,7 @@ jobs:
             if [ -n "$CID" ]; then
               gh api -X PATCH "repos/${REPO}/issues/comments/${CID}" -f body="$BODY" >/dev/null \
                 || echo "::notice::could not update the gate comment (see the job summary)"
-            else
+            elif [ "${2:-no}" = "create" ]; then
               gh pr comment "$PR" --repo "$REPO" --body "$BODY" >/dev/null \
                 || echo "::notice::could not post the gate comment (expected on fork PRs)"
             fi
@@ -486,7 +494,7 @@ jobs:
           case "$ENABLED" in
             false)
               echo "::notice::Preview tier inert — ${REASON}."
-              say "⏭️ **No e2e ran for this PR.** The preview tier was inert because ${REASON}. This is a deliberate skip, not a passing test run."
+              say "⏭️ **No e2e ran for this PR.** The preview tier was inert because ${REASON}. This is a deliberate skip, not a passing test run." create
               exit 0
               ;;
             true)

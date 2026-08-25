@@ -316,7 +316,9 @@ const main = async (): Promise<void> => {
   try {
     parsed = parseJsonc(source);
   } catch (error) {
-    throw new Error(`Could not parse ${options.config} as JSONC: ${(error as Error).message}`);
+    throw new Error(`Could not parse ${options.config} as JSONC: ${(error as Error).message}`, {
+      cause: error,
+    });
   }
   if (!isRecord(parsed)) throw new Error(`${options.config} is not a JSON object.`);
 
