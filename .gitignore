@@ -1,0 +1,45 @@
+node_modules
+*.tgz
+
+# Build output
+build/
+dist/
+.output/
+**/.svelte-kit/
+*.tsbuildinfo
+
+# Cloudflare / wrangler local state
+.wrangler/
+
+# Secrets. Wrangler reads .dev.vars; Vite reads .env — they are NOT interchangeable.
+.env
+.env.*
+!.env.example
+.dev.vars
+.dev.vars.*
+
+# Test output
+test-results/
+playwright-report/
+blob-report/
+coverage/
+*.lcov
+
+# Per-check logs written by scripts/ci-checks.ts, replayed into the job log then discarded.
+.ci-logs/
+
+# Editor. Only the two shared files above are committed; personal overrides stay local.
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+.idea
+
+# Claude config is committed (shared settings, hooks, worktree manifest).
+# Only ephemeral worktrees and personal/local settings stay out.
+.claude/worktrees/
+.claude/settings.local.json
+
+# Scratch — one gitignored sandbox, never committed (ADR-0001).
+sandbox/
+
+.DS_Store

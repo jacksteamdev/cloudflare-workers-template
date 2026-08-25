@@ -1,0 +1,37 @@
+{
+  "name": "myapp",
+  "private": true,
+  "type": "module",
+  "workspaces": ["apps/*", "packages/*"],
+  "engines": { "bun": ">=1.3.14" },
+  "scripts": {
+    "dev": "bun run scripts/dev.ts",
+    "dev:api": "bun run --filter @myapp/api dev",
+    "dev:web": "bun run --filter @myapp/web dev",
+    "dev:edge": "bun run --filter @myapp/web dev:edge",
+    "build": "bun run --filter '*' build",
+    "format": "oxfmt --write .",
+    "format:check": "oxfmt --check .",
+    "lint": "oxlint",
+    "typecheck": "bun run --filter '*' typecheck",
+    "test": "bun run --filter '*' test && bun test ./.claude/scripts ./scripts",
+    "test:e2e": "bun run --filter @myapp/web e2e",
+    "check:deps": "bun run scripts/check-pinned-deps.ts",
+    "db:generate": "bun run --filter @myapp/api db:generate",
+    "db:migrate:local": "bun run --filter @myapp/api db:migrate:local",
+    "db:migrate:remote": "bun run --filter @myapp/api db:migrate:remote",
+    "changeset": "changeset",
+    "release": "changeset git-tag",
+    "setup": "bun run scripts/setup.ts"
+  },
+  "devDependencies": {
+    "@changesets/changelog-github": "1.0.0",
+    "@changesets/cli": "3.0.1",
+    "@types/bun": "1.4.0",
+    "@typescript/native-preview": "7.0.0-dev.20260707.2",
+    "lefthook": "2.1.10",
+    "oxfmt": "0.65.0",
+    "oxlint": "1.80.0",
+    "typescript": "6.0.3"
+  }
+}

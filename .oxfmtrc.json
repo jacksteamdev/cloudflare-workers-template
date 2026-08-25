@@ -1,0 +1,11 @@
+{
+  "svelte": true,
+  "ignorePatterns": [
+    "**/.svelte-kit/",
+    "**/build/",
+    "**/dist/",
+    "**/CHANGELOG.md",
+    ".changeset/",
+    "bun.lock"
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "typescript.tsdk": "node_modules/typescript/lib",
+  "editor.formatOnSave": true,
+  "editor.defaultFormatter": "oxc.oxc-vscode",
+  "[svelte]": { "editor.defaultFormatter": "oxc.oxc-vscode" },
+  "files.associations": { "*.css": "tailwindcss" }
+}
