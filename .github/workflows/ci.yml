@@ -152,9 +152,10 @@ jobs:
 
       - name: Install dependencies
         if: ${{ steps.gate.outputs.run == 'true' }}
-        # A plain one-shot install, deliberately. hd-chat-app wraps this in a 3-attempt retry loop;
-        # that exists for a self-hosted NUC on a flaky 5G uplink that drops a download every few
-        # runs. On GitHub-hosted runners a failed install is a real signal — a bad lockfile, a
+        # A plain one-shot install, deliberately. A 3-attempt retry loop around this is a common
+        # pattern, but it exists for self-hosted runners on flaky uplinks that drop a download
+        # every few runs. On GitHub-hosted runners a failed install is a real signal — a bad
+        # lockfile, a
         # yanked package, an npm outage — and retrying it three times just turns a fast, honest
         # failure into a slow, confusing one. Do not port the retry loop here.
         run: bun install --frozen-lockfile

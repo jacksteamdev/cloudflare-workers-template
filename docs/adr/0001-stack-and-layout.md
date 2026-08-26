@@ -2,8 +2,8 @@
 
 - **Status:** Accepted
 - **Date:** 2026-08-25
-- **Context source:** template design session; ported from the house patterns in `yosoy` and
-  `hd-chat-app`
+- **Context source:** template design session; ported from patterns already running in production
+  across two prior projects
 
 ## Context
 
@@ -14,10 +14,10 @@ survive a copy is _why_ the split is shaped this way, which constraint each pin 
 and which of these choices are load-bearing versus merely tidy. That is what this record is.
 
 The target is a full-stack app on Cloudflare Workers: a server-rendered frontend, an HTTP API with
-a database, and an agent-friendly check loop fast enough to run on every edit. Two existing repos
-(`yosoy`, `hd-chat-app`) already run most of these patterns in production and supplied the
-evidence; where they conflict, the newer one wins and the disagreement is recorded rather than
-smoothed over.
+a database, and an agent-friendly check loop fast enough to run on every edit. Most of these
+patterns were already running in production across two prior projects, which supplied the
+evidence; where those two disagreed, the newer approach wins and the disagreement is recorded
+rather than smoothed over.
 
 ## Decision
 
@@ -150,9 +150,11 @@ is a property of deriving schemas from a database column type — not a reason t
 
 ### Formatting and linting: oxfmt + oxlint, no Biome
 
-Following `yosoy`, the newer of the two reference repos: `oxfmt` is the single formatter across
-TS/JS/Markdown/`.svelte`, `oxlint` is the linter. One toolchain family, Rust-fast, and fast enough
-to run inside a per-edit agent hook rather than only at commit time.
+`oxfmt` is the single formatter across TS/JS/Markdown/`.svelte`, `oxlint` is the linter. One
+toolchain family, Rust-fast, and fast enough to run inside a per-edit agent hook rather than only
+at commit time. This follows the more recent of the two prior projects, which moved off Biome; the
+older one still runs Biome plus oxfmt for Markdown, and the split toolchain was the thing it
+disliked.
 
 ### Typechecking: official `svelte-check --tsgo`, and TypeScript 6 alongside tsgo 7
 

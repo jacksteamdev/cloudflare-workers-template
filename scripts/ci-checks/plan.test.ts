@@ -180,7 +180,7 @@ describe("planChecks", () => {
   });
 
   test("never plans e2e — that lane lives in the preview workflow, against the deployed URL", () => {
-    // Regression guard, in the spirit of hd-chat-app's: an e2e check here would test a local dev
+    // Regression guard: an e2e check here would test a local dev
     // server nobody ships, while leaving the actual preview deployment untested. If this test
     // fails, the fix is to delete the check, not the test.
     const everything = { web: true, api: true, shared: true, deps: true, ...PR };

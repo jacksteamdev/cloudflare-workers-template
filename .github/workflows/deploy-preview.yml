@@ -23,9 +23,9 @@ name: Deploy preview
 #
 # `e2e-ok` below is the REQUIRED status check for this repo. GitHub treats a workflow skipped by a
 # path filter as "check never reported", which branch protection shows as permanently pending: a
-# docs-only PR would be unmergeable forever. (yosoy hit exactly this and gates ci.yml in-job for the
-# same reason.) So the workflow always starts, the path list lives in the `filter` step below, and a
-# non-matching PR costs one ~15-second job instead of blocking the merge box.
+# docs-only PR would be unmergeable forever. So the workflow always starts, the path list lives in
+# the `filter` step below, and a non-matching PR costs one ~15-second job instead of blocking the
+# merge box. ci.yml gates in-job for the same reason.
 on:
   pull_request:
 
@@ -144,9 +144,9 @@ jobs:
           bun-version: 1.3.14
 
       # Wrangler runs under NODE, not bun. On Linux with bun 1.3.14 wrangler silently self-exits on
-      # its first Cloudflare API call — no stderr, nothing in its own log file (yosoy diagnosed this
-      # 2026-07-20 via strace: a deliberate exit_group(1) mid-request). Under node the identical
-      # command works. Everything else here stays on bun; only wrangler needs node.
+      # its first Cloudflare API call — no stderr, nothing in its own log file. Diagnosed via
+      # strace: a deliberate exit_group(1) mid-request. Under node the identical command works.
+      # Everything else here stays on bun; only wrangler needs node.
       #
       # Hence `npx wrangler`, never `bunx wrangler`, at every call site below. `npx` resolves
       # node_modules/.bin/wrangler first, so it runs the exact pinned version from bun.lock rather

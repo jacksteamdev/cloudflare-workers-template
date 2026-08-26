@@ -3,10 +3,9 @@
 //
 // Pure by design. Every process spawn, file write, timeout and GitHub annotation lives in
 // ../ci-checks.ts, so the parts worth arguing about are unit-testable in plan.test.ts without
-// booting a shell, a workspace, or a browser. Both repos this template is ported from
-// (yosoy, hd-chat-app) arrived at this same split independently, from opposite directions —
-// yosoy by extracting the planner out of a runner that had grown untestable, hd-chat-app by
-// starting there. It is the one part of the design neither of them regrets.
+// booting a shell, a workspace, or a browser. This split is worth defending: a CI runner that
+// mixes planning with spawning becomes untestable fast, and then nobody dares change the
+// ordering.
 //
 // Gating is NOT decided here: .github/workflows/ci.yml's paths-filter decides, and passes the
 // verdict in as CHANGED_* env vars. `conditionsFromEnv` is the only place those are interpreted.
@@ -91,9 +90,9 @@ const WORKSPACE_MANIFESTS = ["apps/*/package.json", "packages/*/package.json"] a
  *
  * DELIBERATELY NOT HERE — a build check. `typecheck` covers the type errors, and the deploy
  * workflows build the thing they deploy; a third build in CI would be a slower duplicate of one
- * of those two. (yosoy has one, for a reason this template does not have yet: a SvelteKit
- * server-import guard that only `vite build` fires. Add it the day apps/web grows a
- * `$lib/server/**`, and give it its own comment saying so.)
+ * of those two. There is one reason to add it back: SvelteKit's server-import guard — which
+ * catches a `$lib/server/**` module leaking into a client bundle — only fires during
+ * `vite build`. Add it the day that guard would earn its place, and say so in a comment.
  */
 export const planChecks = (c: Conditions, cores: number): readonly Check[] => {
   const code = c.web || c.api || c.shared;

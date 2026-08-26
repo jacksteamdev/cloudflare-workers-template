@@ -48,17 +48,17 @@ jobs:
 
     # An agent job with no ceiling can sit on a runner indefinitely: the action documents a
     # `query()`-iterator bug where the iterator stays open after the result message and the loop
-    # waits on the job timeout to be killed. yosoy saw two runs hang ~140 minutes apiece that way
-    # before capping theirs. 30 rather than the review's 20 because this job is interactive and may
-    # legitimately be asked to do real work.
+    # waits on the job timeout to be killed. Observed in practice as runs hanging ~140 minutes
+    # apiece. 30 rather than the review's 20 because this job is interactive and may legitimately
+    # be asked to do real work.
     timeout-minutes: 30
 
     # This block governs only `secrets.GITHUB_TOKEN` — and that token is not what writes. The
     # action exchanges the job's OIDC identity (`id-token: write`) for a Claude GitHub App
     # installation token carrying the app's own grants, `contents: write` included, regardless of
     # anything listed here. `contents: read` below is least privilege for the default token, not a
-    # push barrier — yosoy's PR #226 established empirically that it never was one: `contents:
-    # read` was in force and `@claude` landed a commit on the PR branch anyway.
+    # push barrier — established empirically: `contents: read` was in force and `@claude` landed a
+    # commit on the PR branch anyway.
     #
     # A useful side effect of pushing with the app token: CI, the preview deploy, and the auto
     # review all trigger on Claude's commits, which pushes made with `GITHUB_TOKEN` would not do —
@@ -97,19 +97,17 @@ jobs:
           #
           # It reads like obvious hygiene — `Read` is allow-listed below, so a persisted
           # `secrets.GITHUB_TOKEN` in `.git/config` would be readable with no classifier in the
-          # loop — and yosoy runs it in both of its Claude workflows (PR #276, 2026-07-30). But
-          # hd-chat-app copied that and reverted it hours later (PR #172 → #173, 2026-08-17) with a
-          # concrete failure in TAG MODE, which is the mode this file runs:
+          # loop. It was tried and reverted hours later, on a concrete failure in TAG MODE, which
+          # is the mode this file runs:
           #
           #   fatal: could not read Username for 'https://github.com': No such device or address
           #   Action failed: Command failed: git fetch origin --depth=20 <branch>
           #
-          # Tag mode re-fetches the PR branch itself ("PR #171: 7 commits, using fetch depth 20")
-          # and uses the checkout's persisted credentials to do it; it does not fall back to the
-          # app token for that fetch. yosoy gets away with it because the Claude GitHub App is
-          # installed there, so the action always has credentials of its own — an assumption a
-          # freshly-cloned template cannot make. Failing closed on a repo that has not installed
-          # the app is exactly the red-on-clone this template is built to avoid.
+          # Tag mode re-fetches the PR branch itself and uses the checkout's persisted credentials
+          # to do it; it does not fall back to the app token for that fetch. A repo with the Claude
+          # GitHub App installed gets away with it, because the action then always has credentials
+          # of its own — an assumption a freshly-cloned template cannot make. Failing closed on a
+          # repo that has not installed the app is exactly the red-on-clone this template avoids.
           #
           # The exposure this would have closed is covered twice over: `Read(.git/**)` /
           # `Read(**/.git/**)` in the deny list below take the no-classifier read path off the
@@ -156,8 +154,8 @@ jobs:
           #
           # 1. `--permission-mode auto` — a separate classifier model judges every non-read action
           #    before it runs. This is what makes a *narrow* allow list safe, and its absence is
-          #    what bit hd-chat-app: under the DEFAULT mode anything unmatched is simply denied, so
-          #    a reviewer that reached for a tool it had no rule for starved — 3 permission
+          #    the classic failure: under the DEFAULT mode anything unmatched is simply denied, so
+          #    a reviewer that reaches for a tool it has no rule for starves — 3 permission
           #    denials, `num_turns: 0`, job green, $1.78 spent, nothing posted. A piped read like
           #    `gh pr diff 12 | head` fails prefix extraction the same way ("parts require
           #    approval", job green, silence). Under auto, unmatched commands route to the
@@ -208,8 +206,8 @@ jobs:
           #    Prefix matching cannot express "this command with that flag": `git push --force`
           #    only matches when the flag sits immediately after `push`, so the idiomatic
           #    `git push origin main --force` walks straight past it — as would `gh api <endpoint>
-          #    -X DELETE`, since `gh api` takes the endpoint first. yosoy spent three review rounds
-          #    adding flag spellings before that sank in. If a restriction needs a flag to express
+          #    -X DELETE`, since `gh api` takes the endpoint first. Chasing this by adding more
+          #    flag spellings does not converge. If a restriction needs a flag to express
           #    it, a deny rule is the wrong tool: leave the command off the allow list and let the
           #    classifier judge it, which is why `gh pr review` is denied outright here rather than
           #    scoped to `--comment` (auto mode already blocks self-approval by default).

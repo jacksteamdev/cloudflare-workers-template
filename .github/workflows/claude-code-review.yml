@@ -35,8 +35,8 @@ jobs:
 
     runs-on: ubuntu-latest
 
-    # Reviews measure 2-11 min in practice. yosoy had two runs hang ~140 min apiece on the
-    # `query()`-iterator bug the action documents (the iterator stays open after the result message
+    # Reviews measure 2-11 min in practice, but runs have been observed hanging ~140 min apiece on
+    # the `query()`-iterator bug the action documents (the iterator stays open after the result
     # and the loop waits on the job timeout to be killed). Cancellation used to mask that; with
     # cancellation deliberately gone above, this is the ONLY thing capping occupancy.
     timeout-minutes: 20
@@ -75,18 +75,15 @@ jobs:
           # Full history — `git merge-base --is-ancestor` needs the previously-reviewed commit to be
           # present, and it can be many pushes back.
           fetch-depth: 0
-          # KEPT here, and deliberately absent from claude.yml. The two repos this template is
-          # ported from disagree, and the disagreement resolves by MODE rather than by recency:
+          # KEPT here, and deliberately absent from claude.yml. Whether this is safe depends on the
+          # action's MODE, not on which file you are looking at:
           #
-          #   - hd-chat-app removed it (PR #173, 2026-08-17) after a concrete failure —
-          #     `fatal: could not read Username for 'https://github.com'` on the action's own
-          #     `git fetch origin --depth=20 <branch>`. That fetch is TAG mode re-fetching the PR
-          #     branch, i.e. claude.yml's mode, and the note it left behind was then copy-pasted
-          #     into its review workflow rather than observed there.
-          #   - yosoy keeps it in BOTH (PR #276, 2026-07-30), and its review workflow — this one,
-          #     `prompt:` mode, no tag-mode re-fetch — has run this way in production since.
+          #   - In TAG mode it breaks, concretely: `fatal: could not read Username for
+          #     'https://github.com'` on the action's own `git fetch origin --depth=20 <branch>`.
+          #     That fetch is tag mode re-fetching the PR branch — i.e. claude.yml's mode.
+          #   - In PROMPT mode — this file — there is no such re-fetch, and it runs fine.
           #
-          # So: positive evidence for prompt mode, a real failure only in tag mode. Nothing after
+          # So: safe for prompt mode, a real failure in tag mode. Nothing after
           # checkout needs the credential either — the resolve and status steps take `GH_TOKEN`
           # from env, and this job never pushes. Keeping it means `secrets.GITHUB_TOKEN` is not
           # left in `.git/config`, where the allow-listed `Read` tool could reach it with no
@@ -197,9 +194,9 @@ jobs:
           # subagents and yields its turn expecting to be re-woken when they
           # finish — that never happens in a headless one-shot CI run, so the
           # agent ends with "still waiting on background agents", writes no
-          # buffered comments, and the job goes green with zero output.
-          # hd-chat-app shipped that for months before noticing (its PR #182 is
-          # titled "the automatic review has never once reviewed anything").
+          # buffered comments, and the job goes green with zero output. That
+          # failure is invisible for months precisely because green-with-no-
+          # comment looks like "nothing to flag".
           # Do the whole review inline instead.
           prompt: |
             Review pull request #${{ github.event.pull_request.number }} in

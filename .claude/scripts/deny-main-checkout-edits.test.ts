@@ -125,9 +125,10 @@ test("allows a changeset in main", async () => {
   expect((await decide(write(mainRoot, ".changeset/lovely-pandas-shake.md"))).denied).toBe(false);
 });
 
-// Guards the exempt list against widening by accident: yosoy (the port source)
-// also exempts `content/vault/`, which is repo-specific and must NOT be here.
-test("does not carry over the port source's repo-specific exemption", async () => {
+// Guards the exempt list against widening by accident. The exemptions must stay
+// generic: a path that only makes sense for one project does not belong in a
+// template, and each one added is a hole in the worktree discipline.
+test("does not carry project-specific exemptions", async () => {
   expect((await decide(write(mainRoot, "content/vault/Day 225.md"))).denied).toBe(true);
 });
 

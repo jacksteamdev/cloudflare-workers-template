@@ -119,8 +119,8 @@ jobs:
           bun-version: 1.3.14
 
       # Wrangler runs under NODE, not bun: on Linux with bun 1.3.14 wrangler silently self-exits on
-      # its first Cloudflare API call — no stderr, no log (yosoy, 2026-07-20, diagnosed via strace:
-      # a deliberate exit_group(1) mid-request). So `npx wrangler`, never `bunx wrangler`. `npx`
+      # its first Cloudflare API call — no stderr, no log. Diagnosed via strace: a deliberate
+      # exit_group(1) mid-request. So `npx wrangler`, never `bunx wrangler`. `npx`
       # picks up node_modules/.bin/wrangler, i.e. the version pinned in bun.lock.
       - uses: actions/setup-node@v5
         if: ${{ steps.guard.outputs.enabled == 'true' }}
