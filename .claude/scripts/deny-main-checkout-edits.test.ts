@@ -183,6 +183,12 @@ test("fails open (exit 0, no deny) when stdin is not JSON at all", async () => {
     stdin: new TextEncoder().encode("not json at all"),
     stdout: "pipe",
     stderr: "pipe",
+    // GITHUB_ACTIONS must be cleared, exactly as the `decide` helper above does.
+    // This test spawns the script directly and so bypasses that scrubbing: inherit a
+    // real CI environment and the hook takes its GITHUB_ACTIONS exemption — a silent
+    // allow that never reaches the parse, never logs, and makes this assertion fail
+    // ONLY on CI while passing on every developer machine. Caught by the first push.
+    env: { ...process.env, GITHUB_ACTIONS: "" },
   });
   await proc.exited;
   expect(proc.exitCode).toBe(0);
