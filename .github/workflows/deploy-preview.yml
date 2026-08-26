@@ -57,7 +57,7 @@ jobs:
     steps:
       # Changed-path gate, in-job (see the header). Uses the PR files API when the repo is not yet
       # checked out, so this runs before the ~40s checkout and costs nothing on a docs-only PR.
-      - uses: dorny/paths-filter@v3
+      - uses: dorny/paths-filter@v4
         id: filter
         with:
           filters: |

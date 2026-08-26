@@ -56,6 +56,15 @@ jobs:
     # this one, prints the summary table on its way out. If GitHub ever hard-kills the job at this
     # limit, the run's whole story is lost, so it sits well above the per-check ceilings.
     timeout-minutes: 20
+
+    # ACTION PINS: every action used anywhere in this repo must declare `runs.using: node24`.
+    # GitHub deprecated the node20 runtime and currently force-runs such actions on node24 with
+    # a warning; when that grace period ends they stop working. Check before bumping OR pinning
+    # back, because the mapping is not intuitive — `actions/upload-artifact@v5` is still node20
+    # despite its release notes claiming otherwise, and v6 is the first major that actually is:
+    #
+    #   gh api "repos/<owner>/<repo>/contents/action.yml?ref=<tag>" --jq .content \
+    #     | base64 -d | grep -m1 using:
     steps:
       - uses: actions/checkout@v6
         with:
@@ -64,7 +73,7 @@ jobs:
           # satisfy once the PR branch falls behind.
           fetch-depth: 0
 
-      - uses: dorny/paths-filter@v3
+      - uses: dorny/paths-filter@v4
         id: filter
         with:
           # `global` is folded into EVERY filter via a YAML anchor (dorny/paths-filter flattens
@@ -141,7 +150,7 @@ jobs:
       # straightforwardly worth it and the guard would be cargo-culted overhead.
       - name: Cache bun install cache
         if: ${{ steps.gate.outputs.run == 'true' }}
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.bun/install/cache
           key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
@@ -179,7 +188,7 @@ jobs:
       # second time on the upload.
       - name: Upload check logs
         if: ${{ failure() && steps.gate.outputs.run == 'true' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ci-logs
           path: .ci-logs/

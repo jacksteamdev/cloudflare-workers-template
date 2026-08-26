@@ -90,7 +90,7 @@ jobs:
 
       - name: Checkout repository
         if: steps.guard.outputs.ok == 'true'
-        uses: actions/checkout@v5
+        uses: actions/checkout@v6
         with:
           fetch-depth: 1
           # NOTE: deliberately NO `persist-credentials: false` here, unlike claude-code-review.yml.
